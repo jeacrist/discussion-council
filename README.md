@@ -6,14 +6,18 @@ for the MVP specification.
 
 ## Current state
 
-Ticket 02 (walking skeleton): the full one-seat pipeline runs. After
-validation passes, the run bootstraps an ephemeral Redis via podman, builds
-the deterministic target brief, runs each seat's model loop (native tool
-calling with `report_finding` and `finish_analysis`), renders the findings
-and reasoning log, Teardown removes the container. Seats run one at a time; parallel seats, read
-tools, and the tool-call budget/failure policy arrive in later tickets. A
-provisional 50-turn safety bound fails a seat that never terminates; ticket 04
-replaces it with the real budget.
+Ticket 03 (read tools): seats can inspect the target with `list_dir`,
+`read_file`, and `grep` alongside `report_finding` and `finish_analysis`.
+Read paths are resolved against the target's realpath; escapes, junk
+directories, and binary files are refused, and oversized results are
+truncated. Ticket 02's full one-seat pipeline still runs: after validation
+passes, the run bootstraps an ephemeral Redis via podman, builds the
+deterministic target brief, runs each seat's model loop (native tool
+calling), renders the findings and reasoning log, and teardown removes the
+container. Seats run one at a time; parallel seats and the tool-call
+budget/failure policy arrive in later tickets. A provisional 50-turn safety
+bound fails a seat that never terminates; ticket 04 replaces it with the
+real budget.
 
 ## Usage
 
@@ -41,6 +45,36 @@ A missing variable is refused before any side effect, and the endpoint is
 preflighted with a `GET /models` before Redis starts: an unreachable endpoint
 is exit 2 and leaves no container or run directory. A model that fails later,
 mid-run, fails its seat and the run exits 1.
+
+## Seat tools
+
+Each seat's model loop offers five tools via native OpenAI tool calling:
+
+| Tool | Purpose |
+| --- | --- |
+| `list_dir` | List a directory's entries, sorted by name, with type and file size. |
+| `read_file` | Read one text file; oversized reads are truncated with a marker. |
+| `grep` | Search a regular expression; hits come back as `path:line: text`. |
+| `report_finding` | Record one finding: severity, file, line, title, evidence, recommendation. |
+| `finish_analysis` | End the seat; the only normal exit. |
+
+The three read tools are scoped to the target:
+
+- Every path is resolved with `realpath` and must stay inside the target
+  root. `..` traversal, absolute paths outside the target, and symlinks
+  leaving the root are all refused as error results — no content leaks.
+- `.git`, `node_modules`, virtualenvs (`venv`, `.venv`, `env`), `vendor`,
+  `dist`, and `build` are refused.
+- Files containing NUL bytes are refused as binary; `grep` skips them.
+- `read_file` is capped at 2,000 lines or 200 KB. A truncated read carries
+  an explicit truncation marker and `"truncated": true`.
+- `grep` stops at 100 matches, reported deterministically: paths relative
+  to the target root, sorted by file then line.
+
+Every tool answers with a JSON object — `{"ok": true, ...}` or
+`{"ok": false, "error": ...}` — and never raises into the loop. A refused
+or failed call is an error result the seat receives and can correct; the
+seat continues until it calls `finish_analysis`.
 
 ## Artifacts
 
