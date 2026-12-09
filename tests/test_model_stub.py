@@ -77,6 +77,26 @@ def test_tool_call_ids_are_unique_across_requests():
     assert len(set(ids)) == 2
 
 
+def test_stub_tool_call_turn_can_carry_reasoning_and_finish_reason():
+    script = [
+        {
+            "tool_calls": [{"name": "report_finding", "arguments": {"severity": "high"}}],
+            "reasoning_content": "reasoning while calling a tool",
+        },
+        {"content": "truncated", "finish_reason": "length"},
+    ]
+    with ModelStub(script) as stub:
+        first = _post(stub.base_url, _payload())
+        second = _post(stub.base_url, _payload())
+
+    message = first["choices"][0]["message"]
+    assert first["choices"][0]["finish_reason"] == "tool_calls"
+    assert message["reasoning_content"] == "reasoning while calling a tool"
+    assert message["tool_calls"][0]["function"]["name"] == "report_finding"
+
+    assert second["choices"][0]["finish_reason"] == "length"
+
+
 def test_stub_response_shape_is_openai_compatible():
     with ModelStub([None]) as stub:
         response = _post(stub.base_url, _payload())

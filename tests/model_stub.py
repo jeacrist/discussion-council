@@ -16,6 +16,11 @@ Script format: a list of turns, one per request index, in arrival order.
 - ``list`` of ``{"name": str, "arguments": dict}``: a tool-call turn. The
   response carries one native tool call per entry with a unique id, and
   ``arguments`` serialized as a JSON string exactly like a real endpoint.
+- ``{"tool_calls": [...], "reasoning_content": str | absent,
+  "finish_reason": str | absent}``: a tool-call turn in dict form, so a
+  tool-call turn can also carry reasoning (the first non-None
+  ``reasoning_content`` is attached to the message) or an explicit
+  ``finish_reason`` such as ``"length"``.
 """
 
 import json
@@ -101,30 +106,39 @@ def _make_handler(stub):
     return _Handler
 
 
+def _tool_calls(stub, entries):
+    return [
+        {
+            "id": stub._next_call_id(),
+            "type": "function",
+            "function": {
+                "name": entry["name"],
+                "arguments": json.dumps(entry.get("arguments", {})),
+            },
+        }
+        for entry in entries
+    ]
+
+
 def _response_for(stub, turn, model):
     if turn is None:
         message = {"role": "assistant", "content": ""}
         finish = "stop"
     elif isinstance(turn, list):
-        calls = []
-        for entry in turn:
-            calls.append(
-                {
-                    "id": stub._next_call_id(),
-                    "type": "function",
-                    "function": {
-                        "name": entry["name"],
-                        "arguments": json.dumps(entry.get("arguments", {})),
-                    },
-                }
-            )
-        message = {"role": "assistant", "content": None, "tool_calls": calls}
+        message = {"role": "assistant", "content": None, "tool_calls": _tool_calls(stub, turn)}
         finish = "tool_calls"
+    elif isinstance(turn, dict) and "tool_calls" in turn:
+        message = {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": _tool_calls(stub, turn["tool_calls"]),
+        }
+        finish = turn.get("finish_reason", "tool_calls")
     else:
         message = {"role": "assistant", "content": turn.get("content", "")}
-        if "reasoning_content" in turn:
-            message["reasoning_content"] = turn["reasoning_content"]
-        finish = "stop"
+        finish = turn.get("finish_reason", "stop")
+    if isinstance(turn, dict) and "reasoning_content" in turn:
+        message["reasoning_content"] = turn["reasoning_content"]
     return {
         "id": "chatcmpl-stub",
         "object": "chat.completion",

@@ -1,9 +1,13 @@
 """Run lifecycle tests at the CLI seam, against a real ephemeral Redis.
 
-The scripted model stub joins these when the seat loop lands; until then the
-skeleton run completes without seats and exits 1 (no findings).
+The scripted model stub replaces the model server, so these tests drive the
+whole seat loop: the brief must reach the system prompt, tool calls must be
+dispatched and stored, reasoning must be logged but never sent back, and the
+run must exit 0 only when a seat finished and reported at least one finding.
+No test here reaches a real model.
 """
 
+import json
 import re
 
 import council
@@ -13,6 +17,7 @@ from helpers import (
     require_podman,
     run_council,
 )
+from model_stub import ModelStub
 
 
 def _target(tmp_path):
@@ -40,13 +45,46 @@ def _run_id_from(result):
     return lines[0].split()[2]
 
 
+def _stub_env(stub):
+    return {"COUNCIL_MODEL_URL": stub.base_url, "COUNCIL_MODEL": "council-test-model"}
+
+
+HIGH = {
+    "severity": "high",
+    "file": "pkg/mod.py",
+    "line": 1,
+    "title": "Off-by-one in VALUE",
+    "evidence": "VALUE = 1",
+    "recommendation": "VALUE = 2",
+}
+MEDIUM = {
+    "severity": "medium",
+    "file": "README.md",
+    "line": 1,
+    "title": "README lacks a license section",
+    "evidence": "# demo",
+    "recommendation": "Add a license section",
+}
+
+REPORT_TWO_FINDINGS = {
+    "tool_calls": [
+        {"name": "report_finding", "arguments": HIGH},
+        {"name": "report_finding", "arguments": MEDIUM},
+    ],
+    "reasoning_content": "the brief shows pkg/mod.py; checking it against the README",
+}
+FINISH = [{"name": "finish_analysis", "arguments": {}}]
+
+
 def test_make_run_id_matches_schema():
     run_id = council.make_run_id()
 
     assert re.fullmatch(r"\d{8}-\d{6}-[0-9a-f]{6}", run_id), run_id
 
 
-def test_skeleton_run_exits_1_with_summary_and_no_containers(tmp_path):
+def test_unreachable_model_fails_the_seat_and_the_run_exits_1(tmp_path):
+    """Validation passed, so the run proceeded; the closed-port endpoint
+    fails the seat, the run still tears down, and exits 1."""
     require_podman()
     target = _target(tmp_path)
     out = tmp_path / "out"
@@ -61,11 +99,235 @@ def test_skeleton_run_exits_1_with_summary_and_no_containers(tmp_path):
     run_id = _run_id_from(result)
     assert "council: target %s" % target in result.stdout
     assert "council: duration " in result.stdout
-    assert "council: seats: none ran" in result.stdout
+    assert "council: seat security: failed:" in result.stdout
     assert "council: artifacts %s" % (out / run_id) in result.stdout
     assert "council: redis container council-redis-%s removed" % run_id in result.stdout
     assert (out / run_id).is_dir()
     assert_no_council_containers()
+
+
+def test_seat_reports_findings_end_to_end(tmp_path):
+    require_podman()
+    target = _target(tmp_path)
+    out = tmp_path / "out"
+    script = [REPORT_TWO_FINDINGS, FINISH]
+
+    with ModelStub(script) as stub:
+        result = run_council(
+            [str(target), "--seats", "security", "--output-dir", str(out)],
+            extra_env=_stub_env(stub),
+            timeout=120,
+        )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    run_id = _run_id_from(result)
+
+    findings_file = out / run_id / "findings" / "security.md"
+    text = findings_file.read_text()
+    assert "## 1. [high] pkg/mod.py:1 — Off-by-one in VALUE" in text
+    assert "## 2. [medium] README.md:1 — README lacks a license section" in text
+    assert text.index("[high]") < text.index("[medium]")  # severity order
+    assert "**Evidence:** VALUE = 1" in text
+    assert "**Recommendation:** VALUE = 2" in text
+
+    assert (
+        "council: seat security: done 3 tool calls, 1 high / 1 medium / 0 low findings"
+        in result.stdout
+    )
+    assert "council: redis container council-redis-%s removed" % run_id in result.stdout
+    assert_no_council_containers()
+
+    # The request stream: the brief and the output rules reached the system
+    # prompt, the two seat tools travel in the API tools field, and the call
+    # is deterministic with an explicit token cap.
+    first = stub.requests[0]
+    system = first["messages"][0]["content"]
+    assert system.startswith("# Security specialist")
+    assert "# Target brief" in system
+    assert "Target repository: %s" % target in system
+    assert "## Output rules" in system
+    assert first["messages"][1]["role"] == "user"
+    assert first["temperature"] == 0.0
+    assert first["max_tokens"] == council.MODEL_MAX_TOKENS
+    assert [tool["function"]["name"] for tool in first["tools"]] == [
+        "report_finding",
+        "finish_analysis",
+    ]
+
+
+def test_reasoning_is_logged_but_never_sent_back(tmp_path):
+    require_podman()
+    target = _target(tmp_path)
+    out = tmp_path / "out"
+    script = [REPORT_TWO_FINDINGS, FINISH]
+
+    with ModelStub(script) as stub:
+        result = run_council(
+            [str(target), "--seats", "security", "--output-dir", str(out)],
+            extra_env=_stub_env(stub),
+            timeout=120,
+        )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    run_id = _run_id_from(result)
+
+    reasoning_log = (out / run_id / "security.reasoning.log").read_text()
+    assert "--- turn 1 ---" in reasoning_log
+    assert "the brief shows pkg/mod.py" in reasoning_log
+
+    # The reasoning never appears in any recorded request — not as a field
+    # and not smuggled into a message body.
+    for request in stub.requests:
+        for message in request["messages"]:
+            assert "reasoning_content" not in message
+            assert "the brief shows pkg/mod.py" not in json.dumps(message)
+
+
+def test_system_prompt_is_identical_across_runs(tmp_path):
+    """Same target, same seat: the brief carries no timestamps, so the
+    system prompt is byte-identical between runs."""
+    require_podman()
+    target = _target(tmp_path)
+    out = tmp_path / "out"
+    script = [REPORT_TWO_FINDINGS, FINISH, REPORT_TWO_FINDINGS, FINISH]
+
+    with ModelStub(script) as stub:
+        first = run_council(
+            [str(target), "--seats", "security", "--output-dir", str(out)],
+            extra_env=_stub_env(stub),
+            timeout=120,
+        )
+        second = run_council(
+            [str(target), "--seats", "security", "--output-dir", str(out)],
+            extra_env=_stub_env(stub),
+            timeout=120,
+        )
+
+    assert first.returncode == 0, first.stdout + first.stderr
+    assert second.returncode == 0, second.stdout + second.stderr
+    assert (
+        stub.requests[0]["messages"][0]["content"]
+        == stub.requests[2]["messages"][0]["content"]
+    )
+
+
+def test_seat_without_findings_exits_1_and_renders_empty_file(tmp_path):
+    require_podman()
+    target = _target(tmp_path)
+    out = tmp_path / "out"
+    script = [FINISH]
+
+    with ModelStub(script) as stub:
+        result = run_council(
+            [str(target), "--seats", "security", "--output-dir", str(out)],
+            extra_env=_stub_env(stub),
+            timeout=120,
+        )
+
+    assert result.returncode == 1
+    run_id = _run_id_from(result)
+    assert "council: seat security: done 1 tool calls, 0 high / 0 medium / 0 low findings" in result.stdout
+    text = (out / run_id / "findings" / "security.md").read_text()
+    assert "(no findings)" in text
+    assert_no_council_containers()
+
+
+def test_invalid_finding_returns_error_tool_result_and_seat_continues(tmp_path):
+    require_podman()
+    target = _target(tmp_path)
+    out = tmp_path / "out"
+    script = [
+        {
+            "tool_calls": [
+                {
+                    "name": "report_finding",
+                    "arguments": dict(HIGH, severity="critical"),  # bad enum
+                },
+                {"name": "report_finding", "arguments": HIGH},
+            ]
+        },
+        FINISH,
+    ]
+
+    with ModelStub(script) as stub:
+        result = run_council(
+            [str(target), "--seats", "security", "--output-dir", str(out)],
+            extra_env=_stub_env(stub),
+            timeout=120,
+        )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (
+        "council: seat security: done 3 tool calls, 1 high / 0 medium / 0 low findings"
+        in result.stdout
+    )
+
+    # The second request carries the error result for the bad call and the
+    # success result for the good one; the seat loop never raised.
+    tool_messages = [
+        message for message in stub.requests[1]["messages"] if message["role"] == "tool"
+    ]
+    assert len(tool_messages) == 2
+    assert json.loads(tool_messages[0]["content"])["ok"] is False
+    assert "severity" in json.loads(tool_messages[0]["content"])["error"]
+    assert json.loads(tool_messages[1]["content"])["ok"] is True
+
+
+def test_truncated_turn_is_recorded_as_failed_and_never_parsed(tmp_path):
+    require_podman()
+    target = _target(tmp_path)
+    out = tmp_path / "out"
+    script = [
+        {"tool_calls": [{"name": "report_finding", "arguments": HIGH}], "finish_reason": "length"},
+        {"tool_calls": [{"name": "report_finding", "arguments": MEDIUM}, dict(FINISH[0])]},
+    ]
+
+    with ModelStub(script) as stub:
+        result = run_council(
+            [str(target), "--seats", "security", "--output-dir", str(out)],
+            extra_env=_stub_env(stub),
+            timeout=120,
+        )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    run_id = _run_id_from(result)
+    # The truncated turn's tool call was not dispatched: only the second
+    # turn's report and the finish call count.
+    assert (
+        "council: seat security: done 2 tool calls, 0 high / 1 medium / 0 low findings"
+        in result.stdout
+    )
+    text = (out / run_id / "findings" / "security.md").read_text()
+    assert "[high]" not in text
+    assert "[medium]" in text
+
+    # The seat was told to continue after the truncation.
+    follow_up = stub.requests[1]["messages"]
+    assert any("truncated" in str(message.get("content", "")) for message in follow_up)
+
+
+def test_unknown_tool_returns_error_and_seat_continues(tmp_path):
+    require_podman()
+    target = _target(tmp_path)
+    out = tmp_path / "out"
+    script = [
+        {"tool_calls": [{"name": "read_file", "arguments": {"path": "pkg/mod.py"}}]},
+        FINISH,
+    ]
+
+    with ModelStub(script) as stub:
+        result = run_council(
+            [str(target), "--seats", "security", "--output-dir", str(out)],
+            extra_env=_stub_env(stub),
+            timeout=120,
+        )
+
+    assert result.returncode == 1  # finished, but reported nothing
+    tool_messages = [
+        message for message in stub.requests[1]["messages"] if message["role"] == "tool"
+    ]
+    assert json.loads(tool_messages[0]["content"])["ok"] is False
+    assert "unknown tool" in json.loads(tool_messages[0]["content"])["error"]
 
 
 def test_run_leaves_target_untouched(tmp_path):
@@ -74,7 +336,7 @@ def test_run_leaves_target_untouched(tmp_path):
     before = _snapshot(target)
 
     result = run_council(
-        [str(target), "--output-dir", str(tmp_path / "out")],
+        [str(target), "--seats", "security", "--output-dir", str(tmp_path / "out")],
         extra_env=MODEL_ENV,
         timeout=120,
     )

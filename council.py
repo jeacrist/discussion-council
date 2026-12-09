@@ -2,18 +2,23 @@
 """council.py — review a target repository from multiple specialist seats.
 
 Ticket 02 (walking skeleton): a valid run passes the front door, then
-bootstraps an ephemeral Redis via podman, records run state under a TTL,
-tears everything down, and prints a summary. The seat model loop completes
-this ticket.
+bootstraps an ephemeral Redis via podman, builds the deterministic brief,
+runs each seat's model loop (native tool calling: report_finding and
+finish_analysis) against the OpenAI-compatible endpoint, renders the
+findings file and reasoning log, tears everything down, and prints a
+summary.
 """
 
 import argparse
+import json
 import os
 import secrets
 import signal
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 import redis
@@ -40,6 +45,80 @@ DEFAULT_OUTPUT_DIR = "runs"
 # random loopback host port, no volume, labeled so runs are findable.
 REDIS_IMAGE = "docker.io/library/redis:7-alpine"
 REDIS_STARTUP_TIMEOUT = 30  # seconds of PING retries before giving up
+
+# Seat loop (ticket 02): native OpenAI tool calling with exactly two tools.
+# Read tools (03), tool-call budgets and the failure policy (04), and
+# parallel seats (05) arrive in later tickets.
+MODEL_MAX_TOKENS = 4096
+MODEL_TIMEOUT_SECONDS = 120
+FINDING_FIELDS = ("severity", "file", "line", "title", "evidence", "recommendation")
+FINDING_SEVERITIES = ("high", "medium", "low")
+SEVERITY_RANK = {"high": 0, "medium": 1, "low": 2}
+
+REPORT_FINDING_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "report_finding",
+        "description": "Report one review finding about the target repository.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "severity": {
+                    "type": "string",
+                    "enum": list(FINDING_SEVERITIES),
+                    "description": (
+                        "high: correctness/security bug or data loss; "
+                        "medium: real defect or risk; low: clarity, "
+                        "maintainability, polish"
+                    ),
+                },
+                "file": {
+                    "type": "string",
+                    "description": "path relative to the target root",
+                },
+                "line": {
+                    "type": "integer",
+                    "description": "1-based line number",
+                },
+                "title": {
+                    "type": "string",
+                    "description": "one-line summary of the finding",
+                },
+                "evidence": {
+                    "type": "string",
+                    "description": "the code or observation that supports the finding",
+                },
+                "recommendation": {
+                    "type": "string",
+                    "description": "how to fix the finding",
+                },
+            },
+            "required": list(FINDING_FIELDS),
+        },
+    },
+}
+
+FINISH_ANALYSIS_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "finish_analysis",
+        "description": "End the seat's analysis. The only normal exit from the loop.",
+        "parameters": {"type": "object", "properties": {}, "required": []},
+    },
+}
+
+SEAT_TOOLS = [REPORT_FINDING_TOOL, FINISH_ANALYSIS_TOOL]
+
+OUTPUT_RULES = """## Output rules
+
+- You have exactly two tools: `report_finding` and `finish_analysis`.
+- Call `report_finding` once per finding. `file` is a path relative to the
+  target root; `line` is 1-based.
+- Severity: high = correctness/security bug or data loss; medium = real
+  defect or risk; low = clarity, maintainability, polish.
+- Work from the brief above. Call `finish_analysis` when your review is
+  complete; it is the only way to end normally.
+"""
 
 
 def build_parser():
@@ -491,14 +570,323 @@ def build_brief(target):
     return brief
 
 
-def run(args):
-    """The run pipeline so far: bootstrap Redis, assemble the brief, tear
-    down, summarize.
+# Seat loop (ticket 02). The model talks through exactly two tools; a seat
+# ends on finish_analysis (the normal exit), a stop turn with no tool calls,
+# or a model error (the seat fails and the run continues).
+KICKOFF_MESSAGE = (
+    "Begin your review of the target repository described in the brief. "
+    "Call report_finding once per finding, then call finish_analysis."
+)
 
-    Returns the process exit code. No seats run yet, so the pipeline always
-    ends degraded — no findings, exit 1 — until the seat model loop lands
-    in the final stage of this ticket.
+TRUNCATION_NOTE = (
+    "[Your previous response was truncated by the max_tokens limit and was "
+    "not used. Continue your review; call finish_analysis when done.]"
+)
+
+
+class ModelError(RuntimeError):
+    """The model endpoint could not be reached or returned an unusable reply."""
+
+
+class ModelClient:
+    """Minimal OpenAI-compatible client: stdlib only, one POST per turn."""
+
+    def __init__(self, base_url, model):
+        self.base_url = base_url.rstrip("/")
+        self.model = model
+
+    def chat(self, messages, tools=None):
+        """Send one chat-completion request; return the first choice.
+
+        Transport problems and malformed replies raise ``ModelError``; the
+        caller decides what a failed turn means.
+        """
+        payload = {
+            "model": self.model,
+            "messages": messages,
+            "temperature": 0.0,
+            "max_tokens": MODEL_MAX_TOKENS,
+        }
+        if tools:
+            payload["tools"] = tools
+        request = urllib.request.Request(
+            self.base_url + "/chat/completions",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(
+                request, timeout=MODEL_TIMEOUT_SECONDS
+            ) as response:
+                data = json.loads(response.read())
+        except urllib.error.HTTPError as error:
+            snippet = error.read(512).decode("utf-8", "replace").strip()
+            raise ModelError(
+                "model endpoint returned HTTP %s: %s" % (error.code, snippet)
+            )
+        except (urllib.error.URLError, OSError, TimeoutError) as error:
+            raise ModelError("model endpoint unreachable: %s" % error)
+        choices = data.get("choices") if isinstance(data, dict) else None
+        if not choices:
+            raise ModelError("model response had no choices: %r" % (data,))
+        return choices[0]
+
+
+def _utc_now():
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _append_reasoning(path, turn, reasoning, note=None):
+    """Append one reasoning excerpt to the seat's log; created on first use.
+
+    The log is a local artifact only — reasoning content is never sent back
+    to the model.
     """
+    header = "--- turn %d%s ---" % (turn, " (%s)" % note if note else "")
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write(header + "\n")
+        handle.write(reasoning.strip() + "\n\n")
+
+
+def _parse_tool_arguments(raw):
+    """Parse a tool-call arguments string; None when it is not a JSON object."""
+    try:
+        arguments = json.loads(raw if raw else "{}")
+    except (ValueError, TypeError):
+        return None
+    return arguments if isinstance(arguments, dict) else None
+
+
+def _report_finding(state, seat, arguments):
+    """Validate one report_finding call, store the record, return the result.
+
+    Invalid calls never raise: they return an error tool result so the seat
+    loop can continue (the failure policy is ticket 04's).
+    """
+    missing = [field for field in FINDING_FIELDS if field not in arguments]
+    if missing:
+        return {"ok": False, "error": "missing finding field(s): %s" % ", ".join(missing)}
+    severity = arguments["severity"]
+    if severity not in FINDING_SEVERITIES:
+        return {
+            "ok": False,
+            "error": "severity must be one of %s; got %r"
+            % (", ".join(FINDING_SEVERITIES), severity),
+        }
+    line = arguments["line"]
+    if isinstance(line, bool):
+        line = None
+    if isinstance(line, str) and line.strip().isdigit():
+        line = int(line.strip())
+    if not isinstance(line, int):
+        return {"ok": False, "error": "line must be an integer; got %r" % (arguments["line"],)}
+    record = {
+        "seat": seat,
+        "severity": severity,
+        "file": arguments["file"],
+        "line": line,
+        "title": arguments["title"],
+        "evidence": arguments["evidence"],
+        "recommendation": arguments["recommendation"],
+    }
+    state.rpush("findings:%s" % seat, json.dumps(record))
+    return {"ok": True, "stored": record}
+
+
+def run_seat(seat, model, state, run_dir, brief):
+    """Run one seat's model loop end to end; return its result dict.
+
+    The system prompt is the specialist file plus the brief plus the output
+    rules; tool schemas travel in the API ``tools`` field. Findings are
+    stored under ``findings:<seat>`` and the seat status under
+    ``status:<seat>``. A ``ModelError`` fails just this seat.
+    """
+    specialist_path = CATALOG_DIR / ("%s.md" % seat)
+    try:
+        specialist_text = specialist_path.read_text(encoding="utf-8")
+    except OSError as error:
+        return {
+            "seat": seat,
+            "status": "failed",
+            "tool_calls": 0,
+            "findings": [],
+            "error": "cannot read specialist file: %s" % error,
+        }
+
+    system_prompt = "%s\n\n%s\n\n%s" % (
+        specialist_text.strip(),
+        brief.strip(),
+        OUTPUT_RULES.strip(),
+    )
+    messages = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": KICKOFF_MESSAGE},
+    ]
+
+    status_field = "status:%s" % seat
+    state.hset(
+        status_field,
+        {
+            "status": "running",
+            "tool_calls": "0",
+            "started_at": _utc_now(),
+            "updated_at": _utc_now(),
+            "error": "",
+        },
+    )
+
+    reasoning_path = run_dir / ("%s.reasoning.log" % seat)
+    tool_calls = 0
+    turn_number = 0
+    finished = False
+    error = None
+
+    while not finished and error is None:
+        try:
+            choice = model.chat(messages, tools=SEAT_TOOLS)
+        except ModelError as model_error:
+            error = str(model_error)
+            break
+        turn_number += 1
+        message = choice.get("message") or {}
+        finish_reason = choice.get("finish_reason")
+        reasoning = message.get("reasoning_content")
+
+        if finish_reason == "length":
+            # A truncated turn is recorded as a failed turn, never parsed as
+            # a result; the seat is told to continue.
+            if reasoning:
+                _append_reasoning(
+                    reasoning_path,
+                    turn_number,
+                    reasoning,
+                    note="truncated by max_tokens; turn not used",
+                )
+            messages.append({"role": "user", "content": TRUNCATION_NOTE})
+            continue
+
+        # Reasoning is logged locally and stripped before the message is
+        # appended to the history — it is never sent back to the model.
+        if reasoning:
+            _append_reasoning(reasoning_path, turn_number, reasoning)
+        messages.append(
+            {key: value for key, value in message.items() if key != "reasoning_content"}
+        )
+
+        calls = message.get("tool_calls") or []
+        if not calls:
+            # A stop turn without tool calls ends the seat (the stub's
+            # past-script default and a real model that stops both land here).
+            finished = True
+            break
+
+        for call in calls:
+            tool_calls += 1
+            function = call.get("function") or {}
+            name = function.get("name")
+            if name == "finish_analysis":
+                finished = True
+                break  # no tool result, no further model request
+            arguments = _parse_tool_arguments(function.get("arguments"))
+            if arguments is None:
+                result = {
+                    "ok": False,
+                    "error": "malformed tool arguments; expected a JSON object",
+                }
+            elif name == "report_finding":
+                result = _report_finding(state, seat, arguments)
+            else:
+                result = {
+                    "ok": False,
+                    "error": "unknown tool %r; available tools: report_finding, "
+                    "finish_analysis" % (name,),
+                }
+            messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": call.get("id"),
+                    "content": json.dumps(result),
+                }
+            )
+
+    state.hset(
+        status_field,
+        {
+            "status": "failed" if error else "done",
+            "tool_calls": str(tool_calls),
+            "updated_at": _utc_now(),
+            "error": error or "",
+        },
+    )
+
+    findings = []
+    if error is None:
+        for raw in state.lrange("findings:%s" % seat):
+            try:
+                findings.append(json.loads(raw))
+            except ValueError:
+                continue
+
+    return {
+        "seat": seat,
+        "status": "failed" if error else "done",
+        "tool_calls": tool_calls,
+        "findings": findings,
+        "error": error,
+    }
+
+
+def render_findings(records, path):
+    """Write one seat's findings file, ordered by severity then path:line."""
+    ordered = sorted(
+        records,
+        key=lambda record: (
+            SEVERITY_RANK.get(record.get("severity"), len(SEVERITY_RANK)),
+            str(record.get("file", "")),
+            record.get("line", 0) if isinstance(record.get("line"), int) else 0,
+        ),
+    )
+    lines = ["# Findings", ""]
+    if not ordered:
+        lines.append("(no findings)")
+    for index, record in enumerate(ordered, start=1):
+        lines.append(
+            "## %d. [%s] %s:%s — %s"
+            % (
+                index,
+                record["severity"],
+                record["file"],
+                record["line"],
+                record["title"],
+            )
+        )
+        lines.append("")
+        lines.append("- **Evidence:** %s" % record["evidence"])
+        lines.append("- **Recommendation:** %s" % record["recommendation"])
+        lines.append("")
+    path.write_text("\n".join(lines).rstrip("\n") + "\n", encoding="utf-8")
+
+
+def _count_severities(records):
+    counts = {severity: 0 for severity in FINDING_SEVERITIES}
+    for record in records:
+        severity = record.get("severity")
+        if severity in counts:
+            counts[severity] += 1
+    return counts
+
+
+def run(args, seats=None):
+    """The run pipeline: bootstrap Redis, assemble the brief, run each seat,
+    render artifacts, tear down, and summarize.
+
+    Returns the process exit code: 0 when every seat finished and at least
+    one finding was reported, 1 otherwise (a seat failed or reported
+    nothing). Seat failures do not abort the run — the remaining seats
+    still execute.
+    """
+    if seats is None:
+        seats = resolve_seats(args.seats)
     run_id = make_run_id()
     container_name = "council-redis-%s" % run_id
     started = time.monotonic()
@@ -559,12 +947,48 @@ def run(args):
         run_dir = Path(args.output_dir) / run_id
         run_dir.mkdir(parents=True, exist_ok=True)
 
+        state.set("phase", "analyze")
+        model = ModelClient(
+            os.environ["COUNCIL_MODEL_URL"], os.environ["COUNCIL_MODEL"]
+        )
+        results = []
+        for seat in seats:
+            result = run_seat(seat, model, state, run_dir, brief)
+            results.append(result)
+            if result["status"] == "done":
+                findings_dir = run_dir / "findings"
+                findings_dir.mkdir(exist_ok=True)
+                render_findings(
+                    result["findings"], findings_dir / ("%s.md" % seat)
+                )
+
+        state.set("phase", "done")
+
         print("council: run %s" % run_id)
         print("council: target %s" % args.target)
         print("council: duration %.2fs" % (time.monotonic() - started))
-        print("council: seats: none ran")
+        total_findings = 0
+        all_done = True
+        for result in results:
+            if result["status"] == "done":
+                counts = _count_severities(result["findings"])
+                total_findings += len(result["findings"])
+                print(
+                    "council: seat %s: done %d tool calls, %d high / %d medium "
+                    "/ %d low findings"
+                    % (
+                        result["seat"],
+                        result["tool_calls"],
+                        counts["high"],
+                        counts["medium"],
+                        counts["low"],
+                    )
+                )
+            else:
+                all_done = False
+                print("council: seat %s: failed: %s" % (result["seat"], result["error"]))
         print("council: artifacts %s" % run_dir)
-        return 1
+        return 0 if (all_done and total_findings >= 1) else 1
     finally:
         cleanup()
         for sig, handler in previous_handlers.items():
@@ -596,8 +1020,8 @@ def main(argv=None):
     if not os.environ.get("COUNCIL_MODEL"):
         refuse("missing COUNCIL_MODEL: set it to the model name to review with")
 
-    # Ticket 02: the walking skeleton — bootstrap, state, teardown, summary.
-    raise SystemExit(run(args))
+    # Ticket 02: the walking skeleton — bootstrap, brief, seat loop, teardown.
+    raise SystemExit(run(args, seats))
 
 
 if __name__ == "__main__":
