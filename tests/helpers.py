@@ -6,6 +6,7 @@ pipeline exists).
 """
 
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -64,6 +65,14 @@ def council_containers():
     if proc.returncode != 0:
         return None
     return [name for name in proc.stdout.split() if name.startswith("council-redis-")]
+
+
+def require_podman():
+    """Skip the test unless podman is available. Run lifecycle tests need a
+    real container runtime; the suite stays runnable without one by skipping
+    them (documented requirement)."""
+    if shutil.which("podman") is None:
+        pytest.skip("podman unavailable; this test needs a real Redis container")
 
 
 def assert_no_council_containers():
