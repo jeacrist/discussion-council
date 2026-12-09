@@ -116,8 +116,9 @@ GREP_TOOL = {
         "description": (
             "Search the target repository for a regular expression. Each hit "
             "is reported as 'path:line: text', paths relative to the target "
-            "root, sorted by file then line. Junk directories, binary files, "
-            "and paths outside the target root are skipped or refused."
+            "root, sorted by file then line; results stop at 100 matches. "
+            "Junk directories, binary files, and paths outside the target "
+            "root are skipped or refused."
         ),
         "parameters": {
             "type": "object",
@@ -203,6 +204,13 @@ SEAT_TOOLS = [
 # path resolution, guards, and caps, scoped to one target root: it answers
 # every call with a JSON result dict and never raises into the seat loop.
 READ_TOOL_NAMES = ("list_dir", "read_file", "grep")
+READ_MAX_LINES = 2000
+READ_MAX_BYTES = 200 * 1024  # 200 KB
+READ_TRUNCATION_MARKER = (
+    "\n[read truncated: capped at %d lines / %d KB]\n"
+    % (READ_MAX_LINES, READ_MAX_BYTES // 1024)
+)
+GREP_MAX_MATCHES = 100
 GREP_LINE_TEXT_LIMIT = 200
 
 
@@ -304,12 +312,26 @@ class ToolExecutor:
                 "error": "refusing binary file (contains NUL bytes): %s" % rel,
             }
         text = data.decode("utf-8", errors="replace")
+        lines = text.splitlines()
+        truncated = False
+        if len(data) > READ_MAX_BYTES:
+            # Reserve the marker's bytes so the returned content, marker
+            # included, still fits under the byte cap.
+            head = READ_MAX_BYTES - len(READ_TRUNCATION_MARKER.encode("utf-8"))
+            text = data[:head].decode("utf-8", errors="replace")
+            lines = text.splitlines()
+            truncated = True
+        if len(lines) > READ_MAX_LINES:
+            text = "\n".join(lines[:READ_MAX_LINES])
+            truncated = True
+        content = text + READ_TRUNCATION_MARKER if truncated else text
         return {
             "ok": True,
             "path": rel,
-            "content": text,
+            "content": content,
             "lines": len(text.splitlines()),
-            "bytes": len(data),
+            "bytes": len(content.encode("utf-8")),
+            "truncated": truncated,
         }
 
     def _grep(self, arguments):
@@ -334,10 +356,14 @@ class ToolExecutor:
         else:
             return {"ok": False, "error": "not found: %s" % rel}
 
-        # Deterministic output: sorted file order, then line order.
+        # Deterministic output: sorted file order, then line order, stopping
+        # at the match cap.
         files.sort(key=lambda path: os.path.relpath(path, self.root))
         matches = []
+        truncated = False
         for path in files:
+            if truncated:
+                break
             try:
                 with open(path, "rb") as handle:
                     data = handle.read()
@@ -353,11 +379,15 @@ class ToolExecutor:
                         "%s:%d: %s"
                         % (match_rel, number, line.strip()[:GREP_LINE_TEXT_LIMIT])
                     )
+                    if len(matches) >= GREP_MAX_MATCHES:
+                        truncated = True
+                        break
         return {
             "ok": True,
             "pattern": pattern,
             "matches": matches,
             "count": len(matches),
+            "truncated": truncated,
         }
 
 OUTPUT_RULES = """## Output rules

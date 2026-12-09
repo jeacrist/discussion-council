@@ -275,3 +275,64 @@ def test_grep_skips_binary_files(tmp_path):
     grep = _tool_results(requests[1])[0]
     assert grep["ok"] is True
     assert grep["matches"] == ["text.py:1: needle in text"]
+
+
+def test_read_is_truncated_at_the_line_cap(tmp_path):
+    require_podman()
+    repo = _target(tmp_path)
+    # 2500 short lines (~20 KB): the 2,000-line cap lands before the byte cap.
+    (repo / "big.py").write_text("".join("x = %d\n" % i for i in range(2500)))
+    script = [
+        [{"name": "read_file", "arguments": {"path": "big.py"}}],
+        FINISH,
+    ]
+
+    result, requests = _run_seated(tmp_path, script, target=repo)
+
+    reading = _tool_results(requests[1])[0]
+    assert reading["ok"] is True
+    assert reading["truncated"] is True
+    assert reading["lines"] == 2000  # the spec's line cap
+    assert reading["content"].startswith("x = 0\n")
+    assert "truncated" in reading["content"]  # explicit truncation marker
+
+
+def test_read_is_truncated_at_the_byte_cap(tmp_path):
+    require_podman()
+    repo = _target(tmp_path)
+    # 1000 lines of 300 bytes = 300 KB: the 200 KB byte cap lands first.
+    (repo / "wide.py").write_text(("y = " + "z" * 296 + "\n") * 1000)
+    script = [
+        [{"name": "read_file", "arguments": {"path": "wide.py"}}],
+        FINISH,
+    ]
+
+    result, requests = _run_seated(tmp_path, script, target=repo)
+
+    reading = _tool_results(requests[1])[0]
+    assert reading["ok"] is True
+    assert reading["truncated"] is True
+    assert reading["bytes"] <= 200 * 1024
+    assert reading["lines"] < 1000
+    assert "truncated" in reading["content"]
+
+
+def test_grep_stops_at_the_match_cap(tmp_path):
+    require_podman()
+    repo = _target(tmp_path)
+    (repo / "many.py").write_text("".join("NEEDLE_%d\n" % i for i in range(150)))
+    script = [
+        [{"name": "grep", "arguments": {"pattern": "NEEDLE"}}],
+        FINISH,
+    ]
+
+    result, requests = _run_seated(tmp_path, script, target=repo)
+
+    grep = _tool_results(requests[1])[0]
+    assert grep["ok"] is True
+    assert grep["count"] == 100  # the spec's match cap
+    assert len(grep["matches"]) == 100
+    assert grep["truncated"] is True
+    # Deterministic: the first 100 hits in sorted file-then-line order.
+    assert grep["matches"][0] == "many.py:1: NEEDLE_0"
+    assert grep["matches"][-1] == "many.py:100: NEEDLE_99"
