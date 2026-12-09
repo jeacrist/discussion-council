@@ -129,13 +129,20 @@ def test_stop_turn_without_finish_fails_the_seat_but_keeps_partial_findings(tmp_
     assert_no_council_containers()
 
 
-def test_runaway_seat_hits_the_turn_safety_limit(tmp_path):
-    """A model that keeps calling tools is stopped by the provisional safety
-    bound; ticket 04 replaces it with the real tool-call budget."""
+def test_runaway_seat_hits_the_default_tool_call_budget(tmp_path):
+    """A model that keeps calling tools is stopped by the default tool-call
+    budget: exactly the cap of calls, then one forced-finish turn the seat
+    answers with finish_analysis. The 50-request safety limit is now only a
+    backstop and never fires here."""
     require_podman()
     target = _target(tmp_path)
     out = tmp_path / "out"
-    script = [REPORT_TWO_FINDINGS] * (council.MODEL_TURN_SAFETY_LIMIT + 1)
+    cap = council.DEFAULT_TURN_CAP
+    # Each REPORT_TWO_FINDINGS turn dispatches two calls, so the cap is
+    # reached mid-turn: turn cap//2 + 1 dispatches the 15th call and gets its
+    # second call refused, and the next request is the forced finish, which
+    # the seat answers — one extra call beyond the cap is the exit itself.
+    script = [REPORT_TWO_FINDINGS] * (cap // 2 + 1) + [FINISH]
 
     with ModelStub(script) as stub:
         result = run_council(
@@ -144,9 +151,19 @@ def test_runaway_seat_hits_the_turn_safety_limit(tmp_path):
             timeout=180,
         )
 
-    assert result.returncode == 1
-    assert "safety limit" in result.stdout
-    assert len(stub.requests) == council.MODEL_TURN_SAFETY_LIMIT
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "safety limit" not in result.stdout
+    assert (
+        "council: seat security: done %d tool calls, %d high / %d medium "
+        "/ 0 low findings" % (cap + 1, cap // 2 + 1, cap // 2)
+    ) in result.stdout
+    forced = [
+        request for request in stub.requests
+        if [tool["function"]["name"] for tool in request.get("tools", [])]
+        == ["finish_analysis"]
+    ]
+    assert len(forced) == 1
+    assert len(stub.requests) == cap // 2 + 2
     assert_no_council_containers()
 
 
@@ -339,10 +356,11 @@ def test_truncated_turn_is_recorded_as_failed_and_never_parsed(tmp_path):
     assert result.returncode == 0, result.stdout + result.stderr
     run_id = _run_id_from(result)
     # The truncated turn's tool call was not dispatched: only the second
-    # turn's report and the finish call count.
+    # turn's report and the finish call count. The truncated turn is a
+    # failed turn, surfaced on the seat's summary line.
     assert (
-        "council: seat security: done 2 tool calls, 0 high / 1 medium / 0 low findings"
-        in result.stdout
+        "council: seat security: done 2 tool calls, 0 high / 1 medium "
+        "/ 0 low findings (1 failed turns)" in result.stdout
     )
     text = (out / run_id / "findings" / "security.md").read_text()
     assert "[high]" not in text

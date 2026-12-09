@@ -917,9 +917,11 @@ def build_brief(target):
     return brief
 
 
-# Seat loop (ticket 02). The model talks through exactly two tools; a seat
+# Seat loop (ticket 02). The model talks through native tool calling; a seat
 # ends on finish_analysis (the normal exit), a stop turn with no tool calls,
-# or a model error (the seat fails and the run continues).
+# or a model error (the seat fails and the run continues). Ticket 04 adds
+# the tool-call budget: every dispatched tool call counts against
+# ``turn_cap``, and at exhaustion the seat gets one forced-finish turn.
 KICKOFF_MESSAGE = (
     "Begin your review of the target repository described in the brief. "
     "Use list_dir, read_file, and grep to inspect it as needed; call "
@@ -929,6 +931,17 @@ KICKOFF_MESSAGE = (
 TRUNCATION_NOTE = (
     "[Your previous response was truncated by the max_tokens limit and was "
     "not used. Continue your review; call finish_analysis when done.]"
+)
+
+# Sent as one user message when the tool-call budget is exhausted: the seat
+# may no longer dispatch analysis tool calls, only finish_analysis.
+BUDGET_NOTE = (
+    "Your tool-call budget (%d calls) is exhausted. No other tools are "
+    "available: call finish_analysis now to end your review."
+)
+
+BUDGET_EXHAUSTED_ERROR = (
+    "tool-call budget exhausted; only finish_analysis is available"
 )
 
 
@@ -1062,7 +1075,7 @@ def _report_finding(state, seat, arguments):
     return {"ok": True, "stored": record}
 
 
-def run_seat(seat, model, state, run_dir, brief, target):
+def run_seat(seat, model, state, run_dir, brief, target, turn_cap=DEFAULT_TURN_CAP):
     """Run one seat's model loop end to end; return its result dict.
 
     The system prompt is the specialist file plus the brief plus the output
@@ -1070,6 +1083,11 @@ def run_seat(seat, model, state, run_dir, brief, target):
     executed by a :class:`ToolExecutor` scoped to ``target``. Findings are
     stored under ``findings:<seat>`` and the seat status under
     ``status:<seat>``. A ``ModelError`` fails just this seat.
+
+    The tool-call budget (``turn_cap``) counts every dispatched tool call;
+    ``finish_analysis`` is never blocked by it. At exhaustion the seat gets
+    one forced-finish turn offering only ``finish_analysis``: answering it
+    ends the seat, anything else fails the seat with a clear reason.
     """
     specialist_path = CATALOG_DIR / ("%s.md" % seat)
     try:
@@ -1099,6 +1117,7 @@ def run_seat(seat, model, state, run_dir, brief, target):
         {
             "status": "running",
             "tool_calls": "0",
+            "failed_turns": "0",
             "started_at": _utc_now(),
             "updated_at": _utc_now(),
             "error": "",
@@ -1108,15 +1127,19 @@ def run_seat(seat, model, state, run_dir, brief, target):
     reasoning_path = run_dir / ("%s.reasoning.log" % seat)
     executor = ToolExecutor(target)
     tool_calls = 0
+    failed_turns = 0
     turn_number = 0
     finished = False
+    budget_exhausted = False
     error = None
 
-    while not finished and error is None:
+    while not finished and error is None and not budget_exhausted:
         if turn_number >= MODEL_TURN_SAFETY_LIMIT:
+            # A backstop: the tool-call budget should always stop a runaway
+            # seat long before this many requests.
             error = (
-                "model turn safety limit reached (%d turns); ticket 04 "
-                "replaces this guard with the real tool-call budget"
+                "model turn safety limit reached (%d turns); the tool-call "
+                "budget should have stopped this seat first"
                 % MODEL_TURN_SAFETY_LIMIT
             )
             break
@@ -1133,6 +1156,7 @@ def run_seat(seat, model, state, run_dir, brief, target):
         if finish_reason == "length":
             # A truncated turn is recorded as a failed turn, never parsed as
             # a result; the seat is told to continue.
+            failed_turns += 1
             if reasoning:
                 _append_reasoning(
                     reasoning_path,
@@ -1155,19 +1179,37 @@ def run_seat(seat, model, state, run_dir, brief, target):
         if not calls:
             # A prose turn is not a finished seat: a reasoning model can call
             # a tool next turn. End as failed, keeping findings already
-            # reported; ticket 04's budget governs retry and forced finish.
+            # reported.
             error = "model stopped without finish_analysis"
             break
 
         for call in calls:
-            tool_calls += 1
             function = call.get("function") or {}
             name = function.get("name")
             if name == "finish_analysis":
+                # The exit is never blocked by the budget.
+                tool_calls += 1
                 finished = True
                 break  # no tool result, no further model request
+            if tool_calls >= turn_cap:
+                # The budget is exhausted: this call is refused, not
+                # dispatched. Later calls in the same turn are refused too,
+                # so every tool call in the history still gets a result.
+                budget_exhausted = True
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call.get("id"),
+                        "content": json.dumps(
+                            {"ok": False, "error": BUDGET_EXHAUSTED_ERROR}
+                        ),
+                    }
+                )
+                continue
+            tool_calls += 1
             arguments = _parse_tool_arguments(function.get("arguments"))
             if arguments is None:
+                failed_turns += 1
                 result = {
                     "ok": False,
                     "error": "malformed tool arguments; expected a JSON object",
@@ -1195,11 +1237,49 @@ def run_seat(seat, model, state, run_dir, brief, target):
                 }
             )
 
+        if not budget_exhausted:
+            continue
+
+        # One forced-finish turn: the seat may no longer dispatch analysis
+        # tool calls, only finish_analysis.
+        try:
+            choice = model.chat(
+                messages + [{"role": "user", "content": BUDGET_NOTE % turn_cap}],
+                tools=[FINISH_ANALYSIS_TOOL],
+            )
+        except ModelError as model_error:
+            error = str(model_error)
+            break
+        turn_number += 1
+        message = choice.get("message") or {}
+        finish_reason = choice.get("finish_reason")
+        reasoning = message.get("reasoning_content")
+        if reasoning:
+            _append_reasoning(
+                reasoning_path, turn_number, reasoning, note="forced finish turn"
+            )
+        calls = message.get("tool_calls") or []
+        if finish_reason != "length" and any(
+            (call.get("function") or {}).get("name") == "finish_analysis"
+            for call in calls
+        ):
+            tool_calls += 1
+            finished = True
+        else:
+            error = (
+                "seat ignored the forced finish after its tool-call budget "
+                "(%d calls) was exhausted" % turn_cap
+            )
+        messages.append(
+            {key: value for key, value in message.items() if key != "reasoning_content"}
+        )
+
     state.hset(
         status_field,
         {
             "status": "failed" if error else "done",
             "tool_calls": str(tool_calls),
+            "failed_turns": str(failed_turns),
             "updated_at": _utc_now(),
             "error": error or "",
         },
@@ -1216,6 +1296,7 @@ def run_seat(seat, model, state, run_dir, brief, target):
         "seat": seat,
         "status": "failed" if error else "done",
         "tool_calls": tool_calls,
+        "failed_turns": failed_turns,
         "findings": findings,
         "error": error,
     }
@@ -1343,7 +1424,10 @@ def run(args, seats=None):
         state.set("phase", "analyze")
         results = []
         for seat in seats:
-            result = run_seat(seat, model, state, run_dir, brief, args.target)
+            result = run_seat(
+                seat, model, state, run_dir, brief, args.target,
+                turn_cap=args.turn_cap,
+            )
             results.append(result)
             if result["status"] == "done" or result["findings"]:
                 findings_dir = run_dir / "findings"
@@ -1363,7 +1447,7 @@ def run(args, seats=None):
             if result["status"] == "done":
                 counts = _count_severities(result["findings"])
                 total_findings += len(result["findings"])
-                print(
+                line = (
                     "council: seat %s: done %d tool calls, %d high / %d medium "
                     "/ %d low findings"
                     % (
@@ -1374,6 +1458,9 @@ def run(args, seats=None):
                         counts["low"],
                     )
                 )
+                if result.get("failed_turns"):
+                    line += " (%d failed turns)" % result["failed_turns"]
+                print(line)
             else:
                 all_done = False
                 print("council: seat %s: failed: %s" % (result["seat"], result["error"]))
