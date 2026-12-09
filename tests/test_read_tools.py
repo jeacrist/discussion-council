@@ -54,20 +54,26 @@ def test_list_dir_returns_sorted_entries_in_the_next_request(tmp_path):
     """A list_dir call on a subdirectory comes back as an ok result the
     model sees on its next turn."""
     require_podman()
+    repo = _target(tmp_path)
+    (repo / "pkg" / "a.py").write_text("A = 1\n")
+    (repo / "pkg" / "z.py").write_text("Z = 1\n")
     script = [
         [{"name": "list_dir", "arguments": {"path": "pkg"}}],
         FINISH,
     ]
 
-    result, requests = _run_seated(tmp_path, script)
+    result, requests = _run_seated(tmp_path, script, target=repo)
 
     assert result.returncode == 1  # the seat finished, but reported no finding
     listing = _tool_results(requests[1])[0]
     assert listing["ok"] is True
     assert listing["path"] == "pkg"
-    assert listing["entries"] == [
-        {"name": "mod.py", "type": "file", "size": len("VALUE = 1\nOTHER = 2\n")}
+    assert [entry["name"] for entry in listing["entries"]] == [
+        "a.py",
+        "mod.py",
+        "z.py",
     ]
+    assert listing["entries"][1]["size"] == len("VALUE = 1\nOTHER = 2\n")
     assert_no_council_containers()
 
 
@@ -336,6 +342,26 @@ def test_grep_stops_at_the_match_cap(tmp_path):
     # Deterministic: the first 100 hits in sorted file-then-line order.
     assert grep["matches"][0] == "many.py:1: NEEDLE_0"
     assert grep["matches"][-1] == "many.py:100: NEEDLE_99"
+
+
+def test_grep_refuses_to_hang_on_catastrophic_backtracking(tmp_path):
+    """A pattern that backtracks catastrophically is cut off by the time
+    budget and reported as a tool error, so the seat never hangs."""
+    require_podman()
+    repo = _target(tmp_path)
+    (repo / "evil.txt").write_text("a" * 80 + "!\n")
+    script = [
+        [{"name": "grep", "arguments": {"pattern": "(a+)+$"}}],
+        FINISH,
+    ]
+
+    result, requests = _run_seated(tmp_path, script, target=repo)
+
+    grep = _tool_results(requests[1])[0]
+    assert grep["ok"] is False
+    assert "time budget" in grep["error"]
+    assert "council: seat security: failed" not in result.stdout
+    assert_no_council_containers()
 
 
 def test_a_tool_error_does_not_end_the_seat(tmp_path):

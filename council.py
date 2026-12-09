@@ -17,6 +17,7 @@ import secrets
 import signal
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -212,10 +213,20 @@ READ_TRUNCATION_MARKER = (
 )
 GREP_MAX_MATCHES = 100
 GREP_LINE_TEXT_LIMIT = 200
+GREP_MAX_LINE_BYTES = 8192
+GREP_TIME_BUDGET_SECONDS = 2
 
 
 class ToolPathRefused(Exception):
     """A tool path was refused: outside the target or in an excluded directory."""
+
+
+class _GrepTimeout(Exception):
+    """A grep pattern exceeded its time budget."""
+
+
+def _raise_grep_timeout(_signum, _frame):
+    raise _GrepTimeout()
 
 
 class ToolExecutor:
@@ -284,6 +295,8 @@ class ToolExecutor:
             return {"ok": False, "error": "not a directory: %s" % rel}
         entries = []
         for name in sorted(os.listdir(real)):
+            if name in EXCLUDED_DIRS:
+                continue
             path = os.path.join(real, name)
             if os.path.islink(path):
                 entries.append({"name": name, "type": "symlink"})
@@ -305,22 +318,20 @@ class ToolExecutor:
         if not os.path.isfile(real):
             return {"ok": False, "error": "not a file: %s" % rel}
         with open(real, "rb") as handle:
-            data = handle.read()
-        if b"\x00" in data:
+            data = handle.read(READ_MAX_BYTES + 1)
+        if _contains_nul(data):
             return {
                 "ok": False,
                 "error": "refusing binary file (contains NUL bytes): %s" % rel,
             }
-        text = data.decode("utf-8", errors="replace")
-        lines = text.splitlines()
-        truncated = False
-        if len(data) > READ_MAX_BYTES:
+        truncated = len(data) > READ_MAX_BYTES
+        if truncated:
             # Reserve the marker's bytes so the returned content, marker
             # included, still fits under the byte cap.
             head = READ_MAX_BYTES - len(READ_TRUNCATION_MARKER.encode("utf-8"))
-            text = data[:head].decode("utf-8", errors="replace")
-            lines = text.splitlines()
-            truncated = True
+            data = data[:head]
+        text = data.decode("utf-8", errors="replace")
+        lines = text.splitlines()
         if len(lines) > READ_MAX_LINES:
             text = "\n".join(lines[:READ_MAX_LINES])
             truncated = True
@@ -357,31 +368,61 @@ class ToolExecutor:
             return {"ok": False, "error": "not found: %s" % rel}
 
         # Deterministic output: sorted file order, then line order, stopping
-        # at the match cap.
+        # at the match cap. Files are streamed line by line, with a hard time
+        # budget so a catastrophic regex cannot hang the run; the alarm is
+        # only available on the main thread.
         files.sort(key=lambda path: os.path.relpath(path, self.root))
         matches = []
         truncated = False
-        for path in files:
-            if truncated:
-                break
-            try:
-                with open(path, "rb") as handle:
-                    data = handle.read()
-            except OSError:
-                continue
-            if b"\x00" in data:
-                continue  # binary files are not searched
-            text = data.decode("utf-8", errors="replace")
-            match_rel = os.path.relpath(path, self.root).replace(os.sep, "/")
-            for number, line in enumerate(text.splitlines(), start=1):
-                if regex.search(line):
-                    matches.append(
-                        "%s:%d: %s"
-                        % (match_rel, number, line.strip()[:GREP_LINE_TEXT_LIMIT])
-                    )
-                    if len(matches) >= GREP_MAX_MATCHES:
-                        truncated = True
-                        break
+        is_main = threading.current_thread() is threading.main_thread()
+        previous_handler = None
+        if is_main:
+            previous_handler = signal.signal(signal.SIGALRM, _raise_grep_timeout)
+            signal.setitimer(signal.ITIMER_REAL, GREP_TIME_BUDGET_SECONDS)
+        try:
+            for path in files:
+                if truncated:
+                    break
+                try:
+                    handle = open(path, "rb")
+                except OSError:
+                    continue
+                with handle:
+                    match_rel = os.path.relpath(path, self.root).replace(os.sep, "/")
+                    number = 1
+                    while True:
+                        raw = handle.readline(GREP_MAX_LINE_BYTES)
+                        if not raw:
+                            break
+                        if _contains_nul(raw):
+                            break  # binary files are not searched
+                        line = raw.decode("utf-8", errors="replace")
+                        ended = line.endswith("\n")
+                        line = line.rstrip("\r\n")
+                        if regex.search(line):
+                            matches.append(
+                                "%s:%d: %s"
+                                % (
+                                    match_rel,
+                                    number,
+                                    line.strip()[:GREP_LINE_TEXT_LIMIT],
+                                )
+                            )
+                            if len(matches) >= GREP_MAX_MATCHES:
+                                truncated = True
+                                break
+                        if ended:
+                            number += 1
+        except _GrepTimeout:
+            return {
+                "ok": False,
+                "error": "grep pattern exceeded the %d-second time budget"
+                % GREP_TIME_BUDGET_SECONDS,
+            }
+        finally:
+            if is_main:
+                signal.setitimer(signal.ITIMER_REAL, 0)
+                signal.signal(signal.SIGALRM, previous_handler)
         return {
             "ok": True,
             "pattern": pattern,
@@ -454,6 +495,11 @@ def catalog_seats():
     return sorted(p.stem for p in CATALOG_DIR.glob("*.md"))
 
 
+def _contains_nul(data):
+    """True when a byte string contains a NUL, i.e. looks binary."""
+    return b"\x00" in data
+
+
 def count_text_file(path):
     """Return the line count of a regular file, or None if it is binary.
 
@@ -466,7 +512,7 @@ def count_text_file(path):
             chunk = handle.read(65536)
             if not chunk:
                 break
-            if b"\x00" in chunk:
+            if _contains_nul(chunk):
                 return None
             lines += chunk.count(b"\n")
     return lines

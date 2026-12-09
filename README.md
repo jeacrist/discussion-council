@@ -64,12 +64,16 @@ The three read tools are scoped to the target:
   root. `..` traversal, absolute paths outside the target, and symlinks
   leaving the root are all refused as error results — no content leaks.
 - `.git`, `node_modules`, virtualenvs (`venv`, `.venv`, `env`), `vendor`,
-  `dist`, and `build` are refused.
+  `dist`, and `build` are refused, and their names are omitted from a
+  `list_dir` listing.
 - Files containing NUL bytes are refused as binary; `grep` skips them.
-- `read_file` is capped at 2,000 lines or 200 KB. A truncated read carries
-  an explicit truncation marker and `"truncated": true`.
-- `grep` stops at 100 matches, reported deterministically: paths relative
-  to the target root, sorted by file then line.
+- `read_file` is capped at 2,000 lines or 200 KB, and reads at most the cap
+  plus one byte; a truncated read carries an explicit truncation marker and
+  `"truncated": true`.
+- `grep` streams files line by line and stops at 100 matches, reported
+  deterministically: paths relative to the target root, sorted by file then
+  line. Each pattern gets a 2-second budget; a catastrophic expression
+  returns an error result instead of hanging the run.
 
 Every tool answers with a JSON object — `{"ok": true, ...}` or
 `{"ok": false, "error": ...}` — and never raises into the loop. A refused

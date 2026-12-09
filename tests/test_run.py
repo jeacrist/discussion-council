@@ -372,6 +372,7 @@ def test_unknown_tool_returns_error_and_seat_continues(tmp_path):
         )
 
     assert result.returncode == 1  # finished, but reported nothing
+    assert "council: seat security: done" in result.stdout
     tool_messages = [
         message for message in stub.requests[1]["messages"] if message["role"] == "tool"
     ]
