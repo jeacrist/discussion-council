@@ -12,6 +12,7 @@ summary.
 import argparse
 import json
 import os
+import re
 import secrets
 import signal
 import subprocess
@@ -108,6 +109,36 @@ READ_FILE_TOOL = {
     },
 }
 
+GREP_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "grep",
+        "description": (
+            "Search the target repository for a regular expression. Each hit "
+            "is reported as 'path:line: text', paths relative to the target "
+            "root, sorted by file then line. Junk directories, binary files, "
+            "and paths outside the target root are skipped or refused."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "pattern": {
+                    "type": "string",
+                    "description": "regular expression to search for",
+                },
+                "path": {
+                    "type": "string",
+                    "description": (
+                        "file or directory to search in, relative to the "
+                        "target root (default: the target root)"
+                    ),
+                },
+            },
+            "required": ["pattern"],
+        },
+    },
+}
+
 REPORT_FINDING_TOOL = {
     "type": "function",
     "function": {
@@ -163,6 +194,7 @@ FINISH_ANALYSIS_TOOL = {
 SEAT_TOOLS = [
     LIST_DIR_TOOL,
     READ_FILE_TOOL,
+    GREP_TOOL,
     REPORT_FINDING_TOOL,
     FINISH_ANALYSIS_TOOL,
 ]
@@ -170,7 +202,8 @@ SEAT_TOOLS = [
 # Read-tool execution (ticket 03). The executor is a small interface over
 # path resolution, guards, and caps, scoped to one target root: it answers
 # every call with a JSON result dict and never raises into the seat loop.
-READ_TOOL_NAMES = ("list_dir", "read_file")
+READ_TOOL_NAMES = ("list_dir", "read_file", "grep")
+GREP_LINE_TEXT_LIMIT = 200
 
 
 class ToolPathRefused(Exception):
@@ -194,6 +227,7 @@ class ToolExecutor:
         handler = {
             "list_dir": self._list_dir,
             "read_file": self._read_file,
+            "grep": self._grep,
         }.get(name)
         if handler is None:
             return {"ok": False, "error": "unknown read tool %r" % (name,)}
@@ -253,12 +287,58 @@ class ToolExecutor:
             "bytes": len(data),
         }
 
+    def _grep(self, arguments):
+        pattern = arguments.get("pattern")
+        if not isinstance(pattern, str) or not pattern:
+            return {"ok": False, "error": "missing or empty pattern"}
+        try:
+            regex = re.compile(pattern)
+        except re.error as error:
+            return {"ok": False, "error": "invalid pattern: %s" % error}
+        real, rel = self._resolve(arguments.get("path", "."))
+
+        if os.path.isfile(real):
+            files = [real]
+        elif os.path.isdir(real):
+            files = []
+            for walk_root, names in _walk_target(real):
+                for name in names:
+                    path = _countable_path(walk_root, name)
+                    if path is not None:
+                        files.append(path)
+        else:
+            return {"ok": False, "error": "not found: %s" % rel}
+
+        # Deterministic output: sorted file order, then line order.
+        files.sort(key=lambda path: os.path.relpath(path, self.root))
+        matches = []
+        for path in files:
+            try:
+                with open(path, "rb") as handle:
+                    data = handle.read()
+            except OSError:
+                continue
+            text = data.decode("utf-8", errors="replace")
+            match_rel = os.path.relpath(path, self.root).replace(os.sep, "/")
+            for number, line in enumerate(text.splitlines(), start=1):
+                if regex.search(line):
+                    matches.append(
+                        "%s:%d: %s"
+                        % (match_rel, number, line.strip()[:GREP_LINE_TEXT_LIMIT])
+                    )
+        return {
+            "ok": True,
+            "pattern": pattern,
+            "matches": matches,
+            "count": len(matches),
+        }
+
 OUTPUT_RULES = """## Output rules
 
-- You have four tools: `list_dir`, `read_file`, `report_finding`, and
-  `finish_analysis`.
-- Use `list_dir` and `read_file` to inspect the target; their paths are
-  relative to the target root.
+- You have five tools: `list_dir`, `read_file`, `grep`, `report_finding`,
+  and `finish_analysis`.
+- Use `list_dir`, `read_file`, and `grep` to inspect the target; their paths
+  are relative to the target root.
 - Call `report_finding` once per finding. `file` is a path relative to the
   target root; `line` is 1-based.
 - Severity: high = correctness/security bug or data loss; medium = real
@@ -739,7 +819,8 @@ def build_brief(target):
 # or a model error (the seat fails and the run continues).
 KICKOFF_MESSAGE = (
     "Begin your review of the target repository described in the brief. "
-    "Call report_finding once per finding, then call finish_analysis."
+    "Use list_dir, read_file, and grep to inspect it as needed; call "
+    "report_finding once per finding, then call finish_analysis."
 )
 
 TRUNCATION_NOTE = (

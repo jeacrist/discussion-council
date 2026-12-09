@@ -196,6 +196,7 @@ def test_seat_reports_findings_end_to_end(tmp_path):
     assert [tool["function"]["name"] for tool in first["tools"]] == [
         "list_dir",
         "read_file",
+        "grep",
         "report_finding",
         "finish_analysis",
     ]

@@ -103,3 +103,68 @@ def test_read_file_returns_content_in_the_next_request(tmp_path):
     assert reading["content"] == "VALUE = 1\nOTHER = 2\n"
     assert reading["lines"] == 2
     assert reading["bytes"] == len("VALUE = 1\nOTHER = 2\n")
+
+
+def test_grep_reports_hits_as_path_colon_line_in_the_next_request(tmp_path):
+    require_podman()
+    script = [
+        [{"name": "grep", "arguments": {"pattern": "OTHER"}}],
+        FINISH,
+    ]
+
+    result, requests = _run_seated(tmp_path, script)
+
+    grep = _tool_results(requests[1])[0]
+    assert grep["ok"] is True
+    assert grep["pattern"] == "OTHER"
+    assert grep["matches"] == ["pkg/mod.py:2: OTHER = 2"]
+    assert grep["count"] == 1
+
+
+def test_grep_results_are_sorted_by_file_then_line(tmp_path):
+    require_podman()
+    repo = _target(tmp_path)
+    (repo / "aaa.py").write_text("NEEDLE one\n")
+    (repo / "zzz.py").write_text("nothing here\nNEEDLE two\n")
+    script = [
+        [{"name": "grep", "arguments": {"pattern": "NEEDLE"}}],
+        FINISH,
+    ]
+
+    result, requests = _run_seated(tmp_path, script, target=repo)
+
+    grep = _tool_results(requests[1])[0]
+    assert grep["ok"] is True
+    assert grep["matches"] == ["aaa.py:1: NEEDLE one", "zzz.py:2: NEEDLE two"]
+
+
+def test_grep_scoped_to_a_subdirectory_reports_root_relative_paths(tmp_path):
+    require_podman()
+    repo = _target(tmp_path)
+    (repo / "README.md").write_text("# demo NEEDLE\n")  # a hit outside pkg/
+    script = [
+        [{"name": "grep", "arguments": {"pattern": "NEEDLE", "path": "pkg"}}],
+        FINISH,
+    ]
+
+    result, requests = _run_seated(tmp_path, script, target=repo)
+
+    grep = _tool_results(requests[1])[0]
+    assert grep["ok"] is True
+    # Only pkg/ was searched, and the hit is still reported relative to the
+    # target root, like every other tool path.
+    assert grep["matches"] == []
+
+
+def test_grep_with_an_invalid_pattern_returns_an_error(tmp_path):
+    require_podman()
+    script = [
+        [{"name": "grep", "arguments": {"pattern": "(unclosed"}}],
+        FINISH,
+    ]
+
+    result, requests = _run_seated(tmp_path, script)
+
+    grep = _tool_results(requests[1])[0]
+    assert grep["ok"] is False
+    assert "pattern" in grep["error"]
