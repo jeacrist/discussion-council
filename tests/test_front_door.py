@@ -2,8 +2,10 @@
 
 Every refusal path must exit 2 with a message naming the problem and must
 start no Redis container. The valid-input tests show the flip side: once
-validation passes, the run pipeline takes over (ticket 02 skeleton) and a
-seatless run exits 1 with a summary — these need podman and skip without it.
+validation passes, the run pipeline takes over and the seats run — here
+against the unreachable test endpoint, so each seat fails and the run exits
+1 after tearing down. Stub-driven end-to-end coverage (findings, reasoning,
+exit 0) lives in tests/test_run.py; these need podman and skip without it.
 """
 
 from helpers import (
@@ -59,17 +61,20 @@ def test_unknown_seat_exits_2_listing_existing_seats(tmp_path, tmp_path_factory)
     assert_no_council_containers()
 
 
-def test_default_seats_pass_validation_and_run_the_skeleton(tmp_path):
+def test_default_seats_pass_validation_and_reach_the_seat_loop(tmp_path):
     require_podman()
     result = run_council([tmp_path], extra_env=MODEL_ENV, timeout=120)
 
     assert result.returncode == 1
     assert "council: run " in result.stdout
-    assert "pipeline not implemented" not in result.stderr
+    # All three default seats ran and failed against the unreachable test
+    # endpoint — validation let the run through to the model loop.
+    for seat in ("security", "architecture", "performance"):
+        assert "council: seat %s: failed:" % seat in result.stdout
     assert_no_council_containers()
 
 
-def test_valid_seat_subset_runs_the_skeleton(tmp_path, tmp_path_factory):
+def test_valid_seat_subset_reaches_the_seat_loop(tmp_path, tmp_path_factory):
     require_podman()
     target = tmp_path_factory.mktemp("repo")
 
@@ -81,7 +86,9 @@ def test_valid_seat_subset_runs_the_skeleton(tmp_path, tmp_path_factory):
 
     assert result.returncode == 1
     assert "council: run " in result.stdout
-    assert "pipeline not implemented" not in result.stderr
+    assert "council: seat security: failed:" in result.stdout
+    assert "council: seat performance: failed:" in result.stdout
+    assert "council: seat architecture" not in result.stdout
     assert_no_council_containers()
 
 
@@ -191,5 +198,5 @@ def test_full_cli_contract_is_accepted(tmp_path):
 
     assert result.returncode == 1
     assert "council: run " in result.stdout
-    assert "pipeline not implemented" not in result.stderr
+    assert "council: seat security: failed:" in result.stdout
     assert_no_council_containers()

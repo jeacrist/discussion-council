@@ -6,10 +6,13 @@ for the MVP specification.
 
 ## Current state
 
-Only the front door exists (ticket 01): validation that refuses every
-unusable run before any side effect. The run pipeline (Redis bootstrap, brief,
-model loop, teardown) is not implemented yet; after validation passes, the
-command exits 2 with `run pipeline not implemented yet`.
+Ticket 02 (walking skeleton): the full one-seat pipeline runs. After
+validation passes, the run bootstraps an ephemeral Redis via podman, builds
+the deterministic target brief, runs each seat's model loop (native tool
+calling with `report_finding` and `finish_analysis`), renders the findings
+and reasoning log, tears Redis down, and prints a summary. Seats run one at
+a time; parallel seats, read tools, and the tool-call budget/failure policy
+arrive in later tickets.
 
 ## Usage
 
@@ -21,7 +24,8 @@ council.py <repo-path> [--seats NAME[,...]] [--turn-cap N] [--redis-ttl S]
 - `<repo-path>`: directory to review (required).
 - `--seats`: comma-separated specialist names; default `security,architecture,performance`.
   Seats resolve from `skills/<name>.md`; an unknown name is refused.
-- `--turn-cap`: maximum tool calls per seat (default 15).
+- `--turn-cap`: maximum tool calls per seat (default 15; not yet enforced —
+  the budget lands in a later ticket).
 - `--redis-ttl`: Redis key TTL in seconds (default 3600).
 - `--output-dir`: run output directory (default `runs`).
 
@@ -32,14 +36,30 @@ council.py <repo-path> [--seats NAME[,...]] [--turn-cap N] [--redis-ttl S]
 | `COUNCIL_MODEL_URL` | OpenAI-compatible endpoint URL |
 | `COUNCIL_MODEL` | model name to review with |
 
-A missing variable is refused before any side effect.
+A missing variable is refused before any side effect. An unreachable
+endpoint fails each seat with an error in the summary; the run still tears
+down and exits 1.
+
+## Artifacts
+
+Each run writes under `<output-dir>/<run-id>/`:
+
+- `findings/<seat>.md` — the seat's findings, ordered by severity then
+  `path:line`; `(no findings)` when the seat reported none.
+- `<seat>.reasoning.log` — the model's `reasoning_content`, per turn, when
+  the endpoint returns any. Reasoning is logged locally and never sent back
+  to the model.
+
+State lives only in the run's Redis keys under `council:<run-id>:`, deleted
+during teardown; the Redis container is `--rm` and removed with the run.
 
 ## Exit codes
 
-- `0` — every seat finished with at least one finding (later tickets).
-- `1` — the run completed but degraded (later tickets).
+- `0` — every seat finished and at least one finding was reported.
+- `1` — the run completed but degraded: a seat failed (e.g. unreachable
+  model endpoint) or no findings were reported at all.
 - `2` — the run could not start: bad target, unknown seat, missing model
-  configuration, or pipeline not implemented yet.
+  configuration, or Redis bootstrap failure.
 
 ## Target size caps
 
