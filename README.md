@@ -6,18 +6,18 @@ for the MVP specification.
 
 ## Current state
 
-Ticket 03 (read tools): seats can inspect the target with `list_dir`,
-`read_file`, and `grep` alongside `report_finding` and `finish_analysis`.
-Read paths are resolved against the target's realpath; escapes, junk
-directories, and binary files are refused, and oversized results are
-truncated. Ticket 02's full one-seat pipeline still runs: after validation
-passes, the run bootstraps an ephemeral Redis via podman, builds the
-deterministic target brief, runs each seat's model loop (native tool
-calling), renders the findings and reasoning log, and teardown removes the
-container. Seats run one at a time; parallel seats and the tool-call
-budget/failure policy arrive in later tickets. A provisional 50-turn safety
-bound fails a seat that never terminates; ticket 04 replaces it with the
-real budget.
+Ticket 04 (budgets and honest failure): every seat's model loop is bounded by
+the `--turn-cap` tool-call budget — each dispatched tool call counts, and at
+exhaustion the seat gets one forced-finish turn offering only
+`finish_analysis` — and the whole run by the `COUNCIL_WALL_CLOCK_SECONDS`
+wall-clock kill switch. Model errors, ignored forced finishes, and runaway
+turns fail a single seat without aborting the run; malformed tool arguments
+and truncated turns are recorded as failed turns. Tickets 01–03 still stand:
+the front door validates and refuses unusable runs; a valid run bootstraps an
+ephemeral Redis via podman, builds the deterministic target brief, runs each
+seat's model loop (native tool calling with the read tools), renders the
+findings and reasoning log, and teardown removes the container. Seats run one
+at a time; parallel seats arrive in ticket 05.
 
 ## Usage
 
@@ -29,8 +29,9 @@ council.py <repo-path> [--seats NAME[,...]] [--turn-cap N] [--redis-ttl S]
 - `<repo-path>`: directory to review (required).
 - `--seats`: comma-separated specialist names; default `security,architecture,performance`.
   Seats resolve from `skills/<name>.md`; an unknown name is refused.
-- `--turn-cap`: maximum tool calls per seat (default 15; not yet enforced —
-  the budget lands in a later ticket).
+- `--turn-cap`: per-seat tool-call budget (default 15); non-positive values
+  are refused. Every dispatched tool call counts toward it; `finish_analysis`
+  never is. See [Budgets and failure](#budgets-and-failure).
 - `--redis-ttl`: Redis key TTL in seconds (default 3600).
 - `--output-dir`: run output directory (default `runs`).
 
@@ -40,6 +41,7 @@ council.py <repo-path> [--seats NAME[,...]] [--turn-cap N] [--redis-ttl S]
 | --- | --- |
 | `COUNCIL_MODEL_URL` | OpenAI-compatible endpoint URL |
 | `COUNCIL_MODEL` | model name to review with |
+| `COUNCIL_WALL_CLOCK_SECONDS` | wall-clock budget for the whole run, in seconds (default 600; must be positive) |
 
 A missing variable is refused before any side effect, and the endpoint is
 preflighted with a `GET /models` before Redis starts: an unreachable endpoint
@@ -80,6 +82,40 @@ Every tool answers with a JSON object — `{"ok": true, ...}` or
 or failed call is an error result the seat receives and can correct; the
 seat continues until it calls `finish_analysis`.
 
+## Budgets and failure
+
+Every seat is bounded twice, and the whole run once:
+
+- **Tool-call budget** (`--turn-cap`, default 15): every dispatched tool
+  call counts against the seat's cap, including calls with malformed
+  arguments or unknown tool names. `finish_analysis` is never blocked by the
+  budget — it is the exit. When the cap is reached, the seat's next analysis
+  call is refused with a budget-exhausted error result instead of being
+  dispatched, and the seat gets exactly one forced-finish turn: a user
+  message saying the budget is exhausted, with the tool list reduced to
+  `finish_analysis` alone. Answering it ends the seat as done; answering it
+  with anything else fails the seat with a clear reason. The seat's summary
+  line counts the forced-finish call too, so a budget-exhausted seat reports
+  one call more than its cap.
+- **Wall-clock kill switch** (`COUNCIL_WALL_CLOCK_SECONDS`, default 600):
+  the run's total deadline, checked before every model request and between
+  seats. When it expires, the current seat is stopped with a wall-clock
+  failure reason, the remaining seats do not start, Redis is torn down, and
+  the summary still prints — exit 1. A non-positive or unparsable value is
+  refused at the front door (exit 2).
+- **No retries**: a model HTTP or transport error fails only its seat; the
+  run continues with the remaining seats and exits 1. The failed request is
+  never retried.
+
+Turns that cannot be used are recorded as failed turns rather than ending
+the run: a truncated turn (`finish_reason: "length"`) and a tool call whose
+arguments are not a JSON object each count as one failed turn in the seat's
+status and, for a seat that still finishes, on its summary line — e.g.
+`done 3 tool calls, 1 high / 0 medium / 0 low findings (1 failed turns)`.
+The provisional 50-request safety limit remains only as a backstop: with the
+budget in place it can fire solely when a seat keeps producing unusable
+turns without ever dispatching a tool call.
+
 ## Artifacts
 
 Each run writes under `<output-dir>/<run-id>/`:
@@ -96,10 +132,12 @@ during teardown; the Redis container is `--rm` and removed with the run.
 ## Exit codes
 
 - `0` — every seat finished and at least one finding was reported.
-- `1` — the run completed but degraded: a seat failed mid-run (for example an
-  HTTP error from the model) or no findings were reported at all.
+- `1` — the run completed but degraded: a seat failed mid-run (an HTTP error
+  from the model, an ignored forced finish, a wall-clock stop, or a safety
+  limit) or no findings were reported at all.
 - `2` — the run could not start: bad target, unknown seat, missing model
-  configuration, an unreachable model endpoint, or Redis bootstrap failure.
+  configuration, an unreachable model endpoint, a non-positive `--turn-cap`
+  or `COUNCIL_WALL_CLOCK_SECONDS`, or Redis bootstrap failure.
 
 ## Target size caps
 

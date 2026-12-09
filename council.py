@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """council.py — review a target repository from multiple specialist seats.
 
-Ticket 02 (walking skeleton): a valid run passes the front door, then
-bootstraps an ephemeral Redis via podman, builds the deterministic brief,
-runs each seat's model loop (native tool calling: report_finding and
-finish_analysis) against the OpenAI-compatible endpoint, renders the
-findings file and reasoning log, tears everything down, and prints a
-summary.
+A valid run passes the front door, then bootstraps an ephemeral Redis via
+podman, builds the deterministic brief, runs each seat's model loop (native
+tool calling) against the OpenAI-compatible endpoint, renders the findings
+file and reasoning log, tears everything down, and prints a summary. Each
+seat is bounded by the --turn-cap tool-call budget with one forced-finish
+turn, and the whole run by the COUNCIL_WALL_CLOCK_SECONDS wall-clock kill
+switch; a model error, an ignored forced finish, or a runaway turn fails one
+seat without aborting the run.
 """
 
 import argparse
@@ -1065,7 +1067,7 @@ def _report_finding(state, seat, arguments):
     """Validate one report_finding call, store the record, return the result.
 
     Invalid calls never raise: they return an error tool result so the seat
-    loop can continue (the failure policy is ticket 04's).
+    loop can continue and the run stays alive.
     """
     missing = [field for field in FINDING_FIELDS if field not in arguments]
     if missing:
