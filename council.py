@@ -17,9 +17,10 @@ CATALOG_DIR = Path(__file__).resolve().parent / "skills"
 # trees and build output out of the count; only regular text files count
 # (files containing NUL bytes are treated as binary and skipped).
 EXCLUDED_DIRS = {
-    ".git", "node_modules", "venv", ".venv", "env", ".env",
+    ".git", "node_modules", "venv", ".venv", "env",
     "vendor", "dist", "build",
 }
+EXCLUDED_NOTE = ", ".join(sorted(EXCLUDED_DIRS))
 MAX_TEXT_FILES = 1000
 MAX_LINES = 50000
 
@@ -49,7 +50,7 @@ def build_parser():
         "--turn-cap",
         type=int,
         default=DEFAULT_TURN_CAP,
-        help="maximum model turns per seat (default: %d)" % DEFAULT_TURN_CAP,
+        help="maximum tool calls per seat (default: %d)" % DEFAULT_TURN_CAP,
     )
     parser.add_argument(
         "--redis-ttl",
@@ -100,7 +101,9 @@ def scan_target(target):
     """Walk the target tree and return (text_file_count, line_count).
 
     Excludes .git, node_modules, virtualenv, vendor, and dist/build
-    directories, and counts only regular text files.
+    directories, and counts only regular text files. Symlinks are skipped so
+    the scan cannot read a file outside the target; an unreadable file is
+    refused rather than crashing the scan.
     """
     files = 0
     lines = 0
@@ -108,9 +111,12 @@ def scan_target(target):
         dirs[:] = [d for d in dirs if d not in EXCLUDED_DIRS]
         for name in names:
             path = os.path.join(root, name)
-            if not os.path.isfile(path):
+            if os.path.islink(path) or not os.path.isfile(path):
                 continue
-            file_lines = count_text_file(path)
+            try:
+                file_lines = count_text_file(path)
+            except OSError as error:
+                refuse("target contains an unreadable file: %s (%s)" % (path, error))
             if file_lines is None:
                 continue
             files += 1
@@ -126,12 +132,12 @@ def check_size_cap(target):
     if files > MAX_TEXT_FILES:
         refuse(
             "target exceeds file cap: %d text files (limit %d); counting "
-            "excludes %s" % (files, MAX_TEXT_FILES, ", ".join(sorted(EXCLUDED_DIRS)))
+            "excludes %s" % (files, MAX_TEXT_FILES, EXCLUDED_NOTE)
         )
     if lines > MAX_LINES:
         refuse(
-            "target exceeds line cap: %d lines (limit %d)"
-            % (lines, MAX_LINES)
+            "target exceeds line cap: %d lines (limit %d); counting "
+            "excludes %s" % (lines, MAX_LINES, EXCLUDED_NOTE)
         )
 
 

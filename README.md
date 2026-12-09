@@ -21,7 +21,7 @@ council.py <repo-path> [--seats NAME[,...]] [--turn-cap N] [--redis-ttl S]
 - `<repo-path>`: directory to review (required).
 - `--seats`: comma-separated specialist names; default `security,architecture,performance`.
   Seats resolve from `skills/<name>.md`; an unknown name is refused.
-- `--turn-cap`: maximum model turns per seat (default 15).
+- `--turn-cap`: maximum tool calls per seat (default 15).
 - `--redis-ttl`: Redis key TTL in seconds (default 3600).
 - `--output-dir`: run output directory (default `runs`).
 
@@ -49,7 +49,9 @@ message states the limit crossed. Counting rules:
 - Regular files only; files containing NUL bytes count as binary and are
   skipped.
 - These directories are excluded entirely: `.git`, `node_modules`,
-  virtualenvs (`venv`, `.venv`, `env`, `.env`), `vendor`, `dist`, `build`.
+  virtualenvs (`venv`, `.venv`, `env`), `vendor`, `dist`, `build`.
+- Symlinked files are skipped, so the scan never counts a file outside the
+  target.
 
 ## Development
 
@@ -60,4 +62,5 @@ python3 -m venv .venv
 ```
 
 Tests run the CLI as a subprocess (the agreed seam) and assert no
-`council-redis-*` container is left behind by a refused run.
+`council-redis-*` container is left behind by a refused run. The container
+assertions use podman; on a machine without it they skip rather than fail.

@@ -139,6 +139,19 @@ def test_missing_model_name_exits_2_naming_the_variable(tmp_path):
     assert_no_council_containers()
 
 
+def test_symlinked_file_outside_target_does_not_count(tmp_path_factory):
+    target = tmp_path_factory.mktemp("repo-with-link")
+    outside = tmp_path_factory.mktemp("outside") / "huge.txt"
+    outside.write_text("\n".join("x = %d" % i for i in range(50001)) + "\n")
+    (target / "linked.py").symlink_to(outside)
+
+    result = run_council([target], extra_env=MODEL_ENV)
+
+    assert result.returncode == 2
+    assert "pipeline not implemented" in result.stderr.lower()
+    assert_no_council_containers()
+
+
 def test_full_cli_contract_is_accepted(tmp_path):
     result = run_council(
         [
