@@ -88,6 +88,60 @@ def test_write_refreshes_ttl(store):
     assert second > mid
 
 
+def test_default_ttl_is_one_hour(store):
+    """The state store's own default is the run's documented crash net: one
+    hour. ``--redis-ttl`` reaches this constructor unchanged."""
+    state = council.RedisState(store.client, store.run_id)  # no ttl: default
+    state.set("ttl_default", "value")
+
+    ttl = store.client.ttl(state.key("ttl_default"))
+
+    assert council.DEFAULT_REDIS_TTL == 3600
+    assert 3590 <= ttl <= 3600
+
+
+def test_ttl_argument_overrides_the_default(store):
+    state = council.RedisState(store.client, store.run_id, ttl=45)
+    state.set("ttl_override", "value")
+
+    ttl = store.client.ttl(state.key("ttl_override"))
+
+    assert 0 < ttl <= 45
+
+
+def test_publish_delivers_json_events_on_the_run_channel(store):
+    """Phase and seat events arrive as small JSON messages on
+    ``council:<run_id>:events`` — a pub/sub channel, not a key."""
+    state = store.make()
+    channel = state.prefix + "events"
+    subscriber = store.client.pubsub()
+    subscriber.subscribe(channel)
+    # Wait until the subscription is registered server-side.
+    while True:
+        message = subscriber.get_message(timeout=1)
+        assert message is not None, "the subscription was never confirmed"
+        if message.get("type") == "subscribe":
+            break
+
+    state.publish("phase", phase="analyze")
+    state.publish("seat", seat="security", status="running", tool_calls=0)
+
+    payloads = []
+    deadline = time.monotonic() + 5
+    while len(payloads) < 2 and time.monotonic() < deadline:
+        message = subscriber.get_message(timeout=1)
+        if message is None or message.get("type") != "message":
+            continue
+        payloads.append(json.loads(message["data"]))
+    subscriber.close()
+
+    assert {"event": "phase", "phase": "analyze"} in payloads
+    assert (
+        {"event": "seat", "seat": "security", "status": "running", "tool_calls": 0}
+        in payloads
+    )
+
+
 def test_delete_all_removes_only_this_runs_keys(store):
     state = store.make()
     other = council.RedisState(store.client, "other-run-id", ttl=120)

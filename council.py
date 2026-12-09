@@ -709,8 +709,9 @@ class RedisState:
     """All Redis state for one run, under the ``council:<run_id>:`` prefix.
 
     Every write refreshes the key's TTL (the crash net from ADR 0001); a ttl
-    of 0 disables expiry. ``delete_all`` removes the run's keys during
-    teardown; the container stops right after.
+    of 0 disables expiry. ``publish`` announces phase and seat events on the
+    run's pub/sub channel, which has no TTL. ``delete_all`` removes the run's
+    keys during teardown; the container stops right after.
     """
 
     def __init__(self, client, run_id, ttl=DEFAULT_REDIS_TTL):
@@ -746,6 +747,22 @@ class RedisState:
 
     def lrange(self, field):
         return self.client.lrange(self.key(field), 0, -1)
+
+    def publish(self, event, **payload):
+        """Publish one JSON event on the run's event channel.
+
+        The channel (``council:<run_id>:events``) is Redis pub/sub: no key,
+        no TTL, nothing to clean up. Events are observability, not state —
+        payloads stay small (kind, phase or seat, status, tool calls, error)
+        and never carry file contents or reasoning — and a delivery failure
+        is swallowed so a broken channel can never fail a seat.
+        """
+        message = {"event": event}
+        message.update(payload)
+        try:
+            self.client.publish(self.prefix + "events", json.dumps(message))
+        except redis.exceptions.RedisError:
+            pass
 
     def delete_all(self):
         for key in self.client.scan_iter(match=self.prefix + "*"):
