@@ -360,7 +360,7 @@ def test_truncated_turn_is_recorded_as_failed_and_never_parsed(tmp_path):
     # failed turn, surfaced on the seat's summary line.
     assert (
         "council: seat security: done 2 tool calls, 0 high / 1 medium "
-        "/ 0 low findings (1 failed turns)" in result.stdout
+        "/ 0 low findings (1 failed turn)" in result.stdout
     )
     text = (out / run_id / "findings" / "security.md").read_text()
     assert "[high]" not in text

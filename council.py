@@ -13,6 +13,7 @@ seat without aborting the run.
 
 import argparse
 import json
+import math
 import os
 import re
 import secrets
@@ -951,14 +952,20 @@ BUDGET_EXHAUSTED_ERROR = (
 WALL_CLOCK_ERROR = (
     "wall-clock limit of %g seconds reached; the seat was stopped mid-review"
 )
+# The deadline expired before this seat could start.
+WALL_CLOCK_SKIPPED = (
+    "wall-clock limit of %g seconds reached before the seat started"
+)
 
 
 class RunDeadline:
     """The run's wall-clock kill switch: one monotonic deadline.
 
-    Built once at run start — covering model preflight, Redis bootstrap, and
-    every seat — and consulted before every model request and between
-    seats, so a slow model can never hold a run past its budget.
+    Built once at run start, covering model preflight, Redis bootstrap, and
+    every seat. It is consulted before every model request and between seats,
+    and each request's socket timeout is capped by whatever time remains, so
+    an in-flight model call cannot run far past the deadline. Bootstrap and
+    teardown have their own bounded timeouts.
     """
 
     def __init__(self, seconds):
@@ -967,6 +974,9 @@ class RunDeadline:
 
     def expired(self):
         return time.monotonic() >= self._expires_at
+
+    def remaining(self):
+        return max(0.0, self._expires_at - time.monotonic())
 
 
 class ModelError(RuntimeError):
@@ -980,11 +990,12 @@ class ModelClient:
         self.base_url = base_url.rstrip("/")
         self.model = model
 
-    def chat(self, messages, tools=None):
+    def chat(self, messages, tools=None, timeout=MODEL_TIMEOUT_SECONDS):
         """Send one chat-completion request; return the first choice.
 
         Transport problems and malformed replies raise ``ModelError``; the
-        caller decides what a failed turn means.
+        caller decides what a failed turn means. ``timeout`` bounds the
+        request in seconds so a run deadline can shrink it.
         """
         payload = {
             "model": self.model,
@@ -1001,7 +1012,7 @@ class ModelClient:
         )
         try:
             with urllib.request.urlopen(
-                request, timeout=MODEL_TIMEOUT_SECONDS
+                request, timeout=timeout
             ) as response:
                 data = json.loads(response.read())
         except urllib.error.HTTPError as error:
@@ -1175,10 +1186,19 @@ def run_seat(
                 % MODEL_TURN_SAFETY_LIMIT
             )
             break
+        timeout = MODEL_TIMEOUT_SECONDS
+        if deadline is not None:
+            remaining = deadline.remaining()
+            if remaining <= 0:
+                error = WALL_CLOCK_ERROR % deadline.seconds
+                break
+            timeout = min(MODEL_TIMEOUT_SECONDS, remaining)
         try:
-            choice = model.chat(messages, tools=SEAT_TOOLS)
+            choice = model.chat(messages, tools=SEAT_TOOLS, timeout=timeout)
         except ModelError as model_error:
             error = str(model_error)
+            if deadline is not None and deadline.expired():
+                error = WALL_CLOCK_ERROR % deadline.seconds
             break
         turn_number += 1
         message = choice.get("message") or {}
@@ -1269,7 +1289,7 @@ def run_seat(
                 }
             )
 
-        if not budget_exhausted:
+        if finished or not budget_exhausted:
             continue
 
         if deadline is not None and deadline.expired():
@@ -1278,13 +1298,23 @@ def run_seat(
 
         # One forced-finish turn: the seat may no longer dispatch analysis
         # tool calls, only finish_analysis.
+        timeout = MODEL_TIMEOUT_SECONDS
+        if deadline is not None:
+            remaining = deadline.remaining()
+            if remaining <= 0:
+                error = WALL_CLOCK_ERROR % deadline.seconds
+                break
+            timeout = min(MODEL_TIMEOUT_SECONDS, remaining)
         try:
             choice = model.chat(
                 messages + [{"role": "user", "content": BUDGET_NOTE % turn_cap}],
                 tools=[FINISH_ANALYSIS_TOOL],
+                timeout=timeout,
             )
         except ModelError as model_error:
             error = str(model_error)
+            if deadline is not None and deadline.expired():
+                error = WALL_CLOCK_ERROR % deadline.seconds
             break
         turn_number += 1
         message = choice.get("message") or {}
@@ -1461,6 +1491,32 @@ def run(args, seats=None):
         state.set("phase", "analyze")
         results = []
         for seat in seats:
+            if deadline.expired():
+                # The wall-clock budget is gone: this seat and every later
+                # one is recorded as failed, never silently skipped.
+                error = WALL_CLOCK_SKIPPED % deadline.seconds
+                state.hset(
+                    "status:%s" % seat,
+                    {
+                        "status": "failed",
+                        "tool_calls": "0",
+                        "failed_turns": "0",
+                        "started_at": "",
+                        "updated_at": _utc_now(),
+                        "error": error,
+                    },
+                )
+                results.append(
+                    {
+                        "seat": seat,
+                        "status": "failed",
+                        "tool_calls": 0,
+                        "failed_turns": 0,
+                        "findings": [],
+                        "error": error,
+                    }
+                )
+                continue
             result = run_seat(
                 seat, model, state, run_dir, brief, args.target,
                 turn_cap=args.turn_cap,
@@ -1473,9 +1529,6 @@ def run(args, seats=None):
                 render_findings(
                     result["findings"], findings_dir / ("%s.md" % seat)
                 )
-            if deadline.expired():
-                # The wall-clock budget is gone: remaining seats do not run.
-                break
 
         state.set("phase", "teardown")
 
@@ -1500,7 +1553,11 @@ def run(args, seats=None):
                     )
                 )
                 if result.get("failed_turns"):
-                    line += " (%d failed turns)" % result["failed_turns"]
+                    count = result["failed_turns"]
+                    line += " (%d failed turn%s)" % (
+                        count,
+                        "" if count == 1 else "s",
+                    )
                 print(line)
             else:
                 all_done = False
@@ -1528,7 +1585,7 @@ def main(argv=None):
         )
     except ValueError:
         wall_clock_seconds = float("nan")
-    if not wall_clock_seconds > 0:
+    if not (math.isfinite(wall_clock_seconds) and wall_clock_seconds > 0):
         refuse("%s must be a positive number of seconds (the run's "
                "wall-clock kill switch); got %r"
                % (WALL_CLOCK_ENV, os.environ.get(WALL_CLOCK_ENV)))

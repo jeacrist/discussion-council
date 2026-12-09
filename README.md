@@ -99,10 +99,11 @@ Every seat is bounded twice, and the whole run once:
   one call more than its cap.
 - **Wall-clock kill switch** (`COUNCIL_WALL_CLOCK_SECONDS`, default 600):
   the run's total deadline, checked before every model request and between
-  seats. When it expires, the current seat is stopped with a wall-clock
-  failure reason, the remaining seats do not start, Redis is torn down, and
-  the summary still prints — exit 1. A non-positive or unparsable value is
-  refused at the front door (exit 2).
+  seats, with each request's socket timeout capped by the time remaining. When
+  it expires, the current seat is stopped with a wall-clock failure reason,
+  the remaining seats are recorded as failed without starting, Redis is torn
+  down, and the summary still prints — exit 1. A non-positive, infinite, or
+  unparsable value is refused at the front door (exit 2).
 - **No retries**: a model HTTP or transport error fails only its seat; the
   run continues with the remaining seats and exits 1. The failed request is
   never retried.

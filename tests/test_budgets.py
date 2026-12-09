@@ -8,7 +8,6 @@ podman; no test reaches a real model.
 
 import json
 
-import council
 from helpers import (
     assert_no_council_containers,
     require_podman,
@@ -147,6 +146,39 @@ def test_runaway_seat_makes_exactly_the_cap_then_forced_finish(tmp_path):
     assert_no_council_containers()
 
 
+def test_finish_in_the_same_turn_as_a_budget_rejection_skips_the_forced_finish(tmp_path):
+    """A turn that is over budget but still carries finish_analysis ends the
+    seat immediately: no extra forced-finish request is sent after it."""
+    require_podman()
+    target = _target(tmp_path)
+    out = tmp_path / "out"
+    script = [
+        READ,
+        [
+            {"name": "read_file", "arguments": {"path": "README.md"}},
+            {"name": "finish_analysis", "arguments": {}},
+        ],
+    ]
+
+    with ModelStub(script) as stub:
+        result = run_council(
+            [
+                str(target),
+                "--seats", "security",
+                "--turn-cap", "1",
+                "--output-dir", str(out),
+            ],
+            extra_env=_stub_env(stub),
+            timeout=120,
+        )
+
+    assert result.returncode == 1  # finished, but reported no finding
+    assert "council: seat security: done 2 tool calls" in result.stdout
+    assert len(stub.requests) == 2
+    assert _forced_finish_requests(stub.requests) == []
+    assert_no_council_containers()
+
+
 def test_ignoring_the_forced_finish_fails_the_seat(tmp_path):
     """A seat that answers the forced-finish turn with anything other than
     finish_analysis is recorded as failed with a clear reason; the run ends
@@ -273,9 +305,11 @@ def test_wall_clock_deadline_skips_remaining_seats(tmp_path):
 
     assert result.returncode == 1, result.stdout + result.stderr
     assert "wall-clock" in result.stdout
-    # The first seat was attempted; the second never started.
+    # The first seat was attempted; the second never started but is still
+    # recorded as failed rather than silently omitted.
     assert "council: seat security:" in result.stdout
-    assert "council: seat architecture:" not in result.stdout
+    assert "council: seat architecture: failed:" in result.stdout
+    assert "before the seat started" in result.stdout
     assert_no_council_containers()
 
 
@@ -287,7 +321,7 @@ def test_invalid_wall_clock_is_refused_with_exit_2(tmp_path):
     out = tmp_path / "out"
 
     with ModelStub([]) as stub:
-        for bad in ("0", "-5", "not-a-number"):
+        for bad in ("0", "-5", "not-a-number", "inf", "nan"):
             env = _stub_env(stub)
             env["COUNCIL_WALL_CLOCK_SECONDS"] = bad
             result = run_council(
@@ -364,7 +398,7 @@ def test_malformed_tool_arguments_are_recorded_and_the_seat_finishes(tmp_path):
     assert result.returncode == 1  # finished, but reported no finding
     assert (
         "council: seat security: done 2 tool calls, 0 high / 0 medium "
-        "/ 0 low findings (1 failed turns)" in result.stdout
+        "/ 0 low findings (1 failed turn)" in result.stdout
     )
     refused = [r for r in _tool_results(stub.requests) if r["ok"] is False]
     assert len(refused) == 1
@@ -378,9 +412,7 @@ def test_turn_safety_limit_remains_a_backstop(tmp_path):
     require_podman()
     target = _target(tmp_path)
     out = tmp_path / "out"
-    script = [{"content": "thinking...", "finish_reason": "length"}] * (
-        council.MODEL_TURN_SAFETY_LIMIT + 5
-    )
+    script = [{"content": "thinking...", "finish_reason": "length"}] * 55
 
     with ModelStub(script) as stub:
         result = run_council(
@@ -395,5 +427,5 @@ def test_turn_safety_limit_remains_a_backstop(tmp_path):
 
     assert result.returncode == 1, result.stdout + result.stderr
     assert "safety limit" in result.stdout
-    assert len(stub.requests) == council.MODEL_TURN_SAFETY_LIMIT
+    assert len(stub.requests) == 50  # the pinned safety limit, not a constant
     assert_no_council_containers()

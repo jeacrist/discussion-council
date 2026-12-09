@@ -73,8 +73,9 @@ completed but degraded (a seat failed or returned nothing); `2` could not run
 
     python council.py <repo-path> [--seats ...] [--turn-cap N] [--redis-ttl S] [--output-dir DIR]
 
-Flags shape one run (default output dir `runs/`); the model endpoint is host
-configuration, read from `COUNCIL_MODEL_URL` and `COUNCIL_MODEL` rather than
+Flags shape one run (default output dir `runs/`); the model endpoint and the
+run's wall-clock budget are host configuration, read from `COUNCIL_MODEL_URL`,
+`COUNCIL_MODEL`, and `COUNCIL_WALL_CLOCK_SECONDS` (default 600) rather than
 passed per run.
 
 ## State machine lives in Redis
@@ -164,6 +165,6 @@ synthesis. Smoke-test on `~/code/caesar-cipher` (199 files, 6,477 lines), then
 ## Open questions (build-time, not conception)
 
 1. Specialist content: what each seat's methodology actually says.
-2. Is 15 tool calls enough for a sound review, and what wall-clock value?
+2. Is 15 tool calls enough for a sound review?
 3. Findings file rendering: exact ordering and whether evidence quotes code.
 4. Whether one read-heavy seat should get a larger budget than another.
