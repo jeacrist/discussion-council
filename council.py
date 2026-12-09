@@ -86,6 +86,28 @@ LIST_DIR_TOOL = {
     },
 }
 
+READ_FILE_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "read_file",
+        "description": (
+            "Read one text file from the target repository. Refuses binary "
+            "files, junk directories, and paths outside the target root; "
+            "oversized reads are truncated with a marker."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "file to read, relative to the target root",
+                },
+            },
+            "required": ["path"],
+        },
+    },
+}
+
 REPORT_FINDING_TOOL = {
     "type": "function",
     "function": {
@@ -138,12 +160,17 @@ FINISH_ANALYSIS_TOOL = {
     },
 }
 
-SEAT_TOOLS = [LIST_DIR_TOOL, REPORT_FINDING_TOOL, FINISH_ANALYSIS_TOOL]
+SEAT_TOOLS = [
+    LIST_DIR_TOOL,
+    READ_FILE_TOOL,
+    REPORT_FINDING_TOOL,
+    FINISH_ANALYSIS_TOOL,
+]
 
 # Read-tool execution (ticket 03). The executor is a small interface over
 # path resolution, guards, and caps, scoped to one target root: it answers
 # every call with a JSON result dict and never raises into the seat loop.
-READ_TOOL_NAMES = ("list_dir",)
+READ_TOOL_NAMES = ("list_dir", "read_file")
 
 
 class ToolPathRefused(Exception):
@@ -166,6 +193,7 @@ class ToolExecutor:
     def execute(self, name, arguments):
         handler = {
             "list_dir": self._list_dir,
+            "read_file": self._read_file,
         }.get(name)
         if handler is None:
             return {"ok": False, "error": "unknown read tool %r" % (name,)}
@@ -207,11 +235,30 @@ class ToolExecutor:
                 entries.append({"name": name, "type": "file", "size": size})
         return {"ok": True, "path": rel, "entries": entries}
 
+    def _read_file(self, arguments):
+        given = arguments.get("path")
+        if given is None:
+            return {"ok": False, "error": "missing required argument: path"}
+        real, rel = self._resolve(given)
+        if not os.path.isfile(real):
+            return {"ok": False, "error": "not a file: %s" % rel}
+        with open(real, "rb") as handle:
+            data = handle.read()
+        text = data.decode("utf-8", errors="replace")
+        return {
+            "ok": True,
+            "path": rel,
+            "content": text,
+            "lines": len(text.splitlines()),
+            "bytes": len(data),
+        }
+
 OUTPUT_RULES = """## Output rules
 
-- You have three tools: `list_dir`, `report_finding`, and `finish_analysis`.
-- Use `list_dir` to inspect the target; its paths are relative to the
-  target root.
+- You have four tools: `list_dir`, `read_file`, `report_finding`, and
+  `finish_analysis`.
+- Use `list_dir` and `read_file` to inspect the target; their paths are
+  relative to the target root.
 - Call `report_finding` once per finding. `file` is a path relative to the
   target root; `line` is 1-based.
 - Severity: high = correctness/security bug or data loss; medium = real

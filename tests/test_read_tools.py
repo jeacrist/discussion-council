@@ -86,3 +86,20 @@ def test_list_dir_without_a_path_lists_the_target_root(tmp_path):
     by_name = {entry["name"]: entry for entry in listing["entries"]}
     assert by_name["pkg"]["type"] == "dir"
     assert by_name["README.md"]["type"] == "file"
+
+
+def test_read_file_returns_content_in_the_next_request(tmp_path):
+    require_podman()
+    script = [
+        [{"name": "read_file", "arguments": {"path": "pkg/mod.py"}}],
+        FINISH,
+    ]
+
+    result, requests = _run_seated(tmp_path, script)
+
+    reading = _tool_results(requests[1])[0]
+    assert reading["ok"] is True
+    assert reading["path"] == "pkg/mod.py"
+    assert reading["content"] == "VALUE = 1\nOTHER = 2\n"
+    assert reading["lines"] == 2
+    assert reading["bytes"] == len("VALUE = 1\nOTHER = 2\n")

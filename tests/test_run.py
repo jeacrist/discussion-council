@@ -195,6 +195,7 @@ def test_seat_reports_findings_end_to_end(tmp_path):
     assert first["max_tokens"] == council.MODEL_MAX_TOKENS
     assert [tool["function"]["name"] for tool in first["tools"]] == [
         "list_dir",
+        "read_file",
         "report_finding",
         "finish_analysis",
     ]
@@ -352,11 +353,13 @@ def test_truncated_turn_is_recorded_as_failed_and_never_parsed(tmp_path):
 
 
 def test_unknown_tool_returns_error_and_seat_continues(tmp_path):
+    """An unknown tool name is an error result the seat loop survives; the
+    read tools of ticket 03 are no longer unknown here."""
     require_podman()
     target = _target(tmp_path)
     out = tmp_path / "out"
     script = [
-        {"tool_calls": [{"name": "read_file", "arguments": {"path": "pkg/mod.py"}}]},
+        {"tool_calls": [{"name": "delete_everything", "arguments": {"path": "pkg/mod.py"}}]},
         FINISH,
     ]
 
