@@ -51,6 +51,11 @@ REDIS_STARTUP_TIMEOUT = 30  # seconds of PING retries before giving up
 # parallel seats (05) arrive in later tickets.
 MODEL_MAX_TOKENS = 4096
 MODEL_TIMEOUT_SECONDS = 120
+MODEL_PREFLIGHT_TIMEOUT = 5
+# Provisional terminal guard until ticket 04 lands the tool-call budget and
+# the wall-clock kill switch: no seat may make more than this many model
+# requests in one run.
+MODEL_TURN_SAFETY_LIMIT = 50
 FINDING_FIELDS = ("severity", "file", "line", "title", "evidence", "recommendation")
 FINDING_SEVERITIES = ("high", "medium", "low")
 SEVERITY_RANK = {"high": 0, "medium": 1, "low": 2}
@@ -188,6 +193,25 @@ def count_text_file(path):
     return lines
 
 
+def _walk_target(target):
+    """Yield ``(root, sorted_names)`` with excluded directories pruned."""
+    for root, dirs, names in os.walk(target):
+        dirs[:] = sorted(d for d in dirs if d not in EXCLUDED_DIRS)
+        yield root, sorted(names)
+
+
+def _countable_path(root, name):
+    """Return the path of a regular file to count, or None to skip it.
+
+    Symlinks, directories, and special files never count; skipping symlinks
+    keeps the scan inside the target.
+    """
+    path = os.path.join(root, name)
+    if os.path.islink(path) or not os.path.isfile(path):
+        return None
+    return path
+
+
 def scan_target(target):
     """Walk the target tree and return (text_file_count, line_count).
 
@@ -198,11 +222,10 @@ def scan_target(target):
     """
     files = 0
     lines = 0
-    for root, dirs, names in os.walk(target):
-        dirs[:] = [d for d in dirs if d not in EXCLUDED_DIRS]
+    for root, names in _walk_target(target):
         for name in names:
-            path = os.path.join(root, name)
-            if os.path.islink(path) or not os.path.isfile(path):
+            path = _countable_path(root, name)
+            if path is None:
                 continue
             try:
                 file_lines = count_text_file(path)
@@ -419,11 +442,10 @@ def _iter_text_files(target):
     target.
     """
     results = []
-    for root, dirs, names in os.walk(target):
-        dirs[:] = sorted(d for d in dirs if d not in EXCLUDED_DIRS)
-        for name in sorted(names):
-            path = os.path.join(root, name)
-            if os.path.islink(path) or not os.path.isfile(path):
+    for root, names in _walk_target(target):
+        for name in names:
+            path = _countable_path(root, name)
+            if path is None:
                 continue
             try:
                 lines = count_text_file(path)
@@ -631,6 +653,27 @@ class ModelClient:
             raise ModelError("model response had no choices: %r" % (data,))
         return choices[0]
 
+    def preflight(self):
+        """Confirm the endpoint answers before any side effect.
+
+        A 2xx JSON reply passes; everything else raises ``ModelError``. Called
+        before Redis starts so an unreachable endpoint is a clean exit 2.
+        """
+        request = urllib.request.Request(self.base_url + "/models")
+        try:
+            with urllib.request.urlopen(
+                request, timeout=MODEL_PREFLIGHT_TIMEOUT
+            ) as response:
+                json.loads(response.read())
+        except urllib.error.HTTPError as error:
+            raise ModelError(
+                "model endpoint returned HTTP %s on /models" % error.code
+            )
+        except ValueError as error:
+            raise ModelError("model endpoint returned unusable JSON: %s" % error)
+        except (urllib.error.URLError, OSError, TimeoutError) as error:
+            raise ModelError("model endpoint unreachable: %s" % error)
+
 
 def _utc_now():
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
@@ -742,6 +785,13 @@ def run_seat(seat, model, state, run_dir, brief):
     error = None
 
     while not finished and error is None:
+        if turn_number >= MODEL_TURN_SAFETY_LIMIT:
+            error = (
+                "model turn safety limit reached (%d turns); ticket 04 "
+                "replaces this guard with the real tool-call budget"
+                % MODEL_TURN_SAFETY_LIMIT
+            )
+            break
         try:
             choice = model.chat(messages, tools=SEAT_TOOLS)
         except ModelError as model_error:
@@ -775,9 +825,10 @@ def run_seat(seat, model, state, run_dir, brief):
 
         calls = message.get("tool_calls") or []
         if not calls:
-            # A stop turn without tool calls ends the seat (the stub's
-            # past-script default and a real model that stops both land here).
-            finished = True
+            # A prose turn is not a finished seat: a reasoning model can call
+            # a tool next turn. End as failed, keeping findings already
+            # reported; ticket 04's budget governs retry and forced finish.
+            error = "model stopped without finish_analysis"
             break
 
         for call in calls:
@@ -820,12 +871,11 @@ def run_seat(seat, model, state, run_dir, brief):
     )
 
     findings = []
-    if error is None:
-        for raw in state.lrange("findings:%s" % seat):
-            try:
-                findings.append(json.loads(raw))
-            except ValueError:
-                continue
+    for raw in state.lrange("findings:%s" % seat):
+        try:
+            findings.append(json.loads(raw))
+        except ValueError:
+            continue
 
     return {
         "seat": seat,
@@ -932,6 +982,14 @@ def run(args, seats=None):
         previous_handlers[sig] = signal.signal(sig, on_signal)
 
     try:
+        model = ModelClient(
+            os.environ["COUNCIL_MODEL_URL"], os.environ["COUNCIL_MODEL"]
+        )
+        try:
+            model.preflight()
+        except ModelError as error:
+            refuse(str(error))
+
         try:
             client, _name = start_redis(run_id)
             container_started = True
@@ -948,21 +1006,18 @@ def run(args, seats=None):
         run_dir.mkdir(parents=True, exist_ok=True)
 
         state.set("phase", "analyze")
-        model = ModelClient(
-            os.environ["COUNCIL_MODEL_URL"], os.environ["COUNCIL_MODEL"]
-        )
         results = []
         for seat in seats:
             result = run_seat(seat, model, state, run_dir, brief)
             results.append(result)
-            if result["status"] == "done":
+            if result["status"] == "done" or result["findings"]:
                 findings_dir = run_dir / "findings"
                 findings_dir.mkdir(exist_ok=True)
                 render_findings(
                     result["findings"], findings_dir / ("%s.md" % seat)
                 )
 
-        state.set("phase", "done")
+        state.set("phase", "teardown")
 
         print("council: run %s" % run_id)
         print("council: target %s" % args.target)

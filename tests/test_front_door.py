@@ -14,6 +14,11 @@ from helpers import (
     require_podman,
     run_council,
 )
+from model_stub import ModelStub
+
+
+def _stub_env(stub):
+    return {"COUNCIL_MODEL_URL": stub.base_url, "COUNCIL_MODEL": "council-test-model"}
 
 
 def test_missing_argument_exits_2_with_specific_message():
@@ -63,12 +68,13 @@ def test_unknown_seat_exits_2_listing_existing_seats(tmp_path, tmp_path_factory)
 
 def test_default_seats_pass_validation_and_reach_the_seat_loop(tmp_path):
     require_podman()
-    result = run_council([tmp_path], extra_env=MODEL_ENV, timeout=120)
+    with ModelStub([]) as stub:
+        result = run_council([tmp_path], extra_env=_stub_env(stub), timeout=120)
 
     assert result.returncode == 1
     assert "council: run " in result.stdout
-    # All three default seats ran and failed against the unreachable test
-    # endpoint — validation let the run through to the model loop.
+    # All three default seats ran against the stub and failed without
+    # finishing — validation let the run through to the model loop.
     for seat in ("security", "architecture", "performance"):
         assert "council: seat %s: failed:" % seat in result.stdout
     assert_no_council_containers()
@@ -78,11 +84,12 @@ def test_valid_seat_subset_reaches_the_seat_loop(tmp_path, tmp_path_factory):
     require_podman()
     target = tmp_path_factory.mktemp("repo")
 
-    result = run_council(
-        [target, "--seats", "security,performance"],
-        extra_env=MODEL_ENV,
-        timeout=120,
-    )
+    with ModelStub([]) as stub:
+        result = run_council(
+            [target, "--seats", "security,performance"],
+            extra_env=_stub_env(stub),
+            timeout=120,
+        )
 
     assert result.returncode == 1
     assert "council: run " in result.stdout
@@ -129,7 +136,8 @@ def test_excluded_directories_do_not_count_toward_caps(tmp_path):
     for i in range(200):
         (excluded / ("dep_%04d.js" % i)).write_text("var x = 1;\n")
 
-    result = run_council([target], extra_env=MODEL_ENV, timeout=120)
+    with ModelStub([]) as stub:
+        result = run_council([target], extra_env=_stub_env(stub), timeout=120)
 
     # Validation passed, so the run proceeded: the 200 excluded files did not
     # count toward the 1000-file cap (a miscount would exit 2 instead).
@@ -168,7 +176,8 @@ def test_symlinked_file_outside_target_does_not_count(tmp_path_factory):
     outside.write_text("\n".join("x = %d" % i for i in range(50001)) + "\n")
     (target / "linked.py").symlink_to(outside)
 
-    result = run_council([target], extra_env=MODEL_ENV, timeout=120)
+    with ModelStub([]) as stub:
+        result = run_council([target], extra_env=_stub_env(stub), timeout=120)
 
     # The 50001-line file behind the symlink did not count toward the line
     # cap, so validation passed and the run proceeded instead of refusing.
@@ -184,17 +193,18 @@ def test_full_cli_contract_is_accepted(tmp_path):
     (target / "README.md").write_text("# demo\n")
     out = tmp_path / "out"
 
-    result = run_council(
-        [
-            target,
-            "--seats", "security",
-            "--turn-cap", "7",
-            "--redis-ttl", "60",
-            "--output-dir", str(out),
-        ],
-        extra_env=MODEL_ENV,
-        timeout=120,
-    )
+    with ModelStub([]) as stub:
+        result = run_council(
+            [
+                target,
+                "--seats", "security",
+                "--turn-cap", "7",
+                "--redis-ttl", "60",
+                "--output-dir", str(out),
+            ],
+            extra_env=_stub_env(stub),
+            timeout=120,
+        )
 
     assert result.returncode == 1
     assert "council: run " in result.stdout

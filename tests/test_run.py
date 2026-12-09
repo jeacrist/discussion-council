@@ -7,6 +7,7 @@ run must exit 0 only when a seat finished and reported at least one finding.
 No test here reaches a real model.
 """
 
+import hashlib
 import json
 import re
 
@@ -33,7 +34,11 @@ def _snapshot(root):
     for path in sorted(root.rglob("*")):
         rel = str(path.relative_to(root))
         if path.is_file():
-            entries[rel] = (path.stat().st_size, path.stat().st_mtime_ns)
+            entries[rel] = (
+                path.stat().st_size,
+                path.stat().st_mtime_ns,
+                hashlib.sha256(path.read_bytes()).hexdigest(),
+            )
         else:
             entries[rel + "/"] = None
     return entries
@@ -82,9 +87,9 @@ def test_make_run_id_matches_schema():
     assert re.fullmatch(r"\d{8}-\d{6}-[0-9a-f]{6}", run_id), run_id
 
 
-def test_unreachable_model_fails_the_seat_and_the_run_exits_1(tmp_path):
-    """Validation passed, so the run proceeded; the closed-port endpoint
-    fails the seat, the run still tears down, and exits 1."""
+def test_unreachable_model_exits_2_before_any_side_effect(tmp_path):
+    """Reachability is checked before the container starts; a closed port is
+    a refused run, not a degraded one, and leaves no artifact directory."""
     require_podman()
     target = _target(tmp_path)
     out = tmp_path / "out"
@@ -95,14 +100,53 @@ def test_unreachable_model_fails_the_seat_and_the_run_exits_1(tmp_path):
         timeout=120,
     )
 
+    assert result.returncode == 2
+    assert "unreachable" in result.stderr.lower()
+    assert not out.exists()
+    assert_no_council_containers()
+
+
+def test_stop_turn_without_finish_fails_the_seat_but_keeps_partial_findings(tmp_path):
+    """A plain stop turn is not a finished seat: the seat is failed with a
+    reason, and the findings it already reported are still rendered."""
+    require_podman()
+    target = _target(tmp_path)
+    out = tmp_path / "out"
+
+    with ModelStub([REPORT_TWO_FINDINGS]) as stub:
+        result = run_council(
+            [str(target), "--seats", "security", "--output-dir", str(out)],
+            extra_env=_stub_env(stub),
+            timeout=120,
+        )
+
     assert result.returncode == 1
     run_id = _run_id_from(result)
-    assert "council: target %s" % target in result.stdout
-    assert "council: duration " in result.stdout
-    assert "council: seat security: failed:" in result.stdout
-    assert "council: artifacts %s" % (out / run_id) in result.stdout
-    assert "council: redis container council-redis-%s removed" % run_id in result.stdout
-    assert (out / run_id).is_dir()
+    assert "council: seat security: failed: model stopped without finish_analysis" in result.stdout
+
+    text = (out / run_id / "findings" / "security.md").read_text()
+    assert "[high]" in text and "[medium]" in text
+    assert_no_council_containers()
+
+
+def test_runaway_seat_hits_the_turn_safety_limit(tmp_path):
+    """A model that keeps calling tools is stopped by the provisional safety
+    bound; ticket 04 replaces it with the real tool-call budget."""
+    require_podman()
+    target = _target(tmp_path)
+    out = tmp_path / "out"
+    script = [REPORT_TWO_FINDINGS] * (council.MODEL_TURN_SAFETY_LIMIT + 1)
+
+    with ModelStub(script) as stub:
+        result = run_council(
+            [str(target), "--seats", "security", "--output-dir", str(out)],
+            extra_env=_stub_env(stub),
+            timeout=180,
+        )
+
+    assert result.returncode == 1
+    assert "safety limit" in result.stdout
+    assert len(stub.requests) == council.MODEL_TURN_SAFETY_LIMIT
     assert_no_council_containers()
 
 
@@ -335,11 +379,12 @@ def test_run_leaves_target_untouched(tmp_path):
     target = _target(tmp_path)
     before = _snapshot(target)
 
-    result = run_council(
-        [str(target), "--seats", "security", "--output-dir", str(tmp_path / "out")],
-        extra_env=MODEL_ENV,
-        timeout=120,
-    )
+    with ModelStub([]) as stub:
+        result = run_council(
+            [str(target), "--seats", "security", "--output-dir", str(tmp_path / "out")],
+            extra_env=_stub_env(stub),
+            timeout=120,
+        )
 
     assert result.returncode == 1
     assert _snapshot(target) == before

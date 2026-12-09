@@ -1,8 +1,7 @@
 """Shared harness for the agreed test seam: council.py run as a subprocess.
 
-Later tickets reuse ``run_council`` and the container assertions here; the
-only collaborator they replace is the model server (not needed until the run
-pipeline exists).
+Run tests reuse ``run_council`` and the container assertions here; the only
+collaborator they replace is the model server, via the scripted stub.
 """
 
 import os
@@ -47,13 +46,13 @@ def run_council(args, extra_env=None, timeout=60):
 
 
 def council_containers():
-    """Names of containers matching ``council-redis-*``, or None if podman
-    is unavailable or the query fails (caller should skip)."""
+    """Names of containers labeled council=1, or None if podman is
+    unavailable or the query fails (caller should skip)."""
     try:
         proc = subprocess.run(
             [
                 "podman", "ps", "-a",
-                "--filter", "name=council-redis",
+                "--filter", "label=council=1",
                 "--format", "{{.Names}}",
             ],
             capture_output=True,
@@ -64,7 +63,7 @@ def council_containers():
         return None
     if proc.returncode != 0:
         return None
-    return [name for name in proc.stdout.split() if name.startswith("council-redis-")]
+    return [name for name in proc.stdout.split() if name]
 
 
 def require_podman():
