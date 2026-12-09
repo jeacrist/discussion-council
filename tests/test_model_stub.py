@@ -2,7 +2,10 @@
 
 The stub replaces the external model server at the agreed seam: it serves
 canned OpenAI chat-completion responses per request index and records every
-request body so tests can assert what the council was sent.
+request body so tests can assert what the council was sent. With
+``seat_scripts`` it also routes turns per seat (identified from the system
+prompt) so parallel seats each get their own script, and it records every
+request's arrival time so tests can observe seat overlap.
 """
 
 import json
@@ -106,6 +109,64 @@ def test_stub_response_shape_is_openai_compatible():
     assert isinstance(response["id"], str) and response["id"]
     assert response["choices"][0]["index"] == 0
     assert response["choices"][0]["message"]["role"] == "assistant"
+
+
+def _payload_for(seat_heading):
+    """A request whose system prompt carries one seat's specialist heading."""
+    return {
+        "model": "stub-model",
+        "messages": [
+            {"role": "system", "content": seat_heading + "\n\nbrief body\n"},
+            {"role": "user", "content": "Begin your review"},
+        ],
+    }
+
+
+def test_stub_routes_scripted_turns_per_seat_by_system_prompt():
+    """With seat_scripts, each seat consumes its own script in its own
+    arrival order — parallel seats no longer share one arrival-indexed
+    script."""
+    seat_scripts = {
+        "security": [{"content": "sec-1"}, {"content": "sec-2"}],
+        "architecture": [{"content": "arch-1"}],
+    }
+    with ModelStub(None, seat_scripts=seat_scripts) as stub:
+        first = _post(stub.base_url, _payload_for("# Security specialist"))
+        second = _post(stub.base_url, _payload_for("# Architecture specialist"))
+        third = _post(stub.base_url, _payload_for("# Security specialist"))
+        fourth = _post(stub.base_url, _payload_for("# Security specialist"))
+
+    assert first["choices"][0]["message"]["content"] == "sec-1"
+    assert second["choices"][0]["message"]["content"] == "arch-1"
+    assert third["choices"][0]["message"]["content"] == "sec-2"
+    # A seat past the end of its own script gets the default empty stop.
+    assert fourth["choices"][0]["message"]["content"] == ""
+    assert fourth["choices"][0]["finish_reason"] == "stop"
+
+
+def test_stub_without_a_seat_match_falls_back_to_the_index_script():
+    """Requests whose system prompt matches no configured seat keep the
+    existing arrival-index behavior."""
+    with ModelStub(
+        [{"content": "first"}, {"content": "second"}],
+        seat_scripts={"security": [{"content": "sec"}]},
+    ) as stub:
+        matched = _post(stub.base_url, _payload_for("# Security specialist"))
+        unmatched = _post(stub.base_url, _payload_for("# Other specialist"))
+
+    assert matched["choices"][0]["message"]["content"] == "sec"
+    # The unmatched request is at index 1 of the arrival-ordered script.
+    assert unmatched["choices"][0]["message"]["content"] == "second"
+
+
+def test_stub_records_arrival_times_alongside_requests():
+    with ModelStub([]) as stub:
+        _post(stub.base_url, _payload_for("# Security specialist"))
+        _post(stub.base_url, _payload_for("# Architecture specialist"))
+
+    assert len(stub.arrival_times) == len(stub.requests) == 2
+    # Arrival order is monotonic: times line up with the request list.
+    assert stub.arrival_times[0] <= stub.arrival_times[1]
 
 
 def test_stub_server_stops_when_context_exits():

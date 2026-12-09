@@ -8,6 +8,13 @@ empty ``stop`` turn so a runaway seat loop cannot hang a test.
 
 Script format: a list of turns, one per request index, in arrival order.
 
+For parallel seats, ``seat_scripts`` maps a seat name to its own script; a
+request is routed to that seat when its system prompt's first line (the
+specialist heading) contains the seat name. Each seat consumes its own
+script in its own arrival order, and a request matching no configured seat
+falls back to the arrival-indexed ``script``. ``arrival_times`` records
+every request's ``time.monotonic()`` arrival, parallel to ``requests``.
+
 - ``None`` or end-of-script: an empty assistant message, finish_reason
   ``stop`` (the default past the script).
 - ``{"content": str, "reasoning_content": str | absent}``: a plain assistant
@@ -40,11 +47,17 @@ class ModelStub:
     OpenAI-compatible endpoint (``http://127.0.0.1:<port>/v1``) and
     ``requests`` holds every parsed request body, in arrival order."""
 
-    def __init__(self, script):
-        self.script = list(script)
+    def __init__(self, script=None, seat_scripts=None):
+        self.script = list(script) if script else []
+        self.seat_scripts = {
+            name: list(turns) for name, turns in (seat_scripts or {}).items()
+        }
         self.requests = []
+        # Parallel to ``requests``: the monotonic time each request arrived.
+        self.arrival_times = []
         self._lock = threading.Lock()
         self._call_seq = 0
+        self._seat_turns = {name: 0 for name in self.seat_scripts}
         self._server = None
         self._thread = None
 
@@ -77,9 +90,42 @@ class ModelStub:
         with self._lock:
             index = len(self.requests)
             self.requests.append(body)
-        if index >= len(self.script):
+            self.arrival_times.append(time.monotonic())
+            seat = self._identify_seat(body)
+            if seat is not None:
+                position = self._seat_turns[seat]
+                self._seat_turns[seat] += 1
+                script = self.seat_scripts[seat]
+            else:
+                position = index
+                script = self.script
+        if position >= len(script):
             return None
-        return self.script[index]
+        return script[position]
+
+    def _identify_seat(self, body):
+        """The configured seat whose system prompt this request carries.
+
+        A seat is identified by its name appearing in the first line of the
+        system prompt — the specialist file's heading (e.g. "# Security
+        specialist"). Requests matching no configured seat return None and
+        fall back to the arrival-indexed script.
+        """
+        messages = body.get("messages") if isinstance(body, dict) else None
+        if not isinstance(messages, list):
+            return None
+        for message in messages:
+            if not isinstance(message, dict) or message.get("role") != "system":
+                continue
+            content = message.get("content")
+            if not isinstance(content, str) or not content.strip():
+                continue
+            heading = content.lstrip().splitlines()[0].lower()
+            for seat in self.seat_scripts:
+                if seat.lower() in heading:
+                    return seat
+            return None
+        return None
 
     def _next_call_id(self):
         with self._lock:
