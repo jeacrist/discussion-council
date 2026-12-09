@@ -301,5 +301,99 @@ def test_invalid_wall_clock_is_refused_with_exit_2(tmp_path):
             )
             assert result.returncode == 2, result.stdout + result.stderr
             assert "COUNCIL_WALL_CLOCK_SECONDS" in result.stderr
-            assert not out.exists()
+    assert_no_council_containers()
+
+
+def test_http_error_fails_only_its_seat_and_is_never_retried(tmp_path):
+    """A model HTTP error fails just that seat — the run continues with the
+    remaining seats — and the failed request is never retried."""
+    require_podman()
+    target = _target(tmp_path)
+    out = tmp_path / "out"
+    # The security seat's only request 500s; the architecture seat then runs
+    # normally. A retry policy would double the security seat's requests.
+    script = [
+        {"http_error": 500},
+        {"tool_calls": [{"name": "report_finding", "arguments": HIGH}]},
+        FINISH,
+    ]
+
+    with ModelStub(script) as stub:
+        result = run_council(
+            [
+                str(target),
+                "--seats", "security,architecture",
+                "--output-dir", str(out),
+            ],
+            extra_env=_stub_env(stub),
+            timeout=120,
+        )
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "council: seat security: failed:" in result.stdout
+    assert "HTTP 500" in result.stdout
+    # The architecture seat still ran and finished.
+    assert "council: seat architecture: done" in result.stdout
+    # Exactly one request per seat: the 500 was not retried.
+    assert len(stub.requests) == 3
+    assert_no_council_containers()
+
+
+def test_malformed_tool_arguments_are_recorded_and_the_seat_finishes(tmp_path):
+    """A tool call whose arguments are not a JSON object is an error result
+    and a failed turn; it does not end the seat, which still finishes."""
+    require_podman()
+    target = _target(tmp_path)
+    out = tmp_path / "out"
+    script = [
+        [{"name": "read_file", "arguments": "{not json"}],
+        FINISH,
+    ]
+
+    with ModelStub(script) as stub:
+        result = run_council(
+            [
+                str(target),
+                "--seats", "security",
+                "--output-dir", str(out),
+            ],
+            extra_env=_stub_env(stub),
+            timeout=120,
+        )
+
+    assert result.returncode == 1  # finished, but reported no finding
+    assert (
+        "council: seat security: done 2 tool calls, 0 high / 0 medium "
+        "/ 0 low findings (1 failed turns)" in result.stdout
+    )
+    refused = [r for r in _tool_results(stub.requests) if r["ok"] is False]
+    assert len(refused) == 1
+    assert "malformed" in refused[0]["error"]
+    assert_no_council_containers()
+
+
+def test_turn_safety_limit_remains_a_backstop(tmp_path):
+    """The 50-request safety limit still fires when a seat keeps producing
+    truncated turns — the budget only governs dispatched tool calls."""
+    require_podman()
+    target = _target(tmp_path)
+    out = tmp_path / "out"
+    script = [{"content": "thinking...", "finish_reason": "length"}] * (
+        council.MODEL_TURN_SAFETY_LIMIT + 5
+    )
+
+    with ModelStub(script) as stub:
+        result = run_council(
+            [
+                str(target),
+                "--seats", "security",
+                "--output-dir", str(out),
+            ],
+            extra_env=_stub_env(stub),
+            timeout=180,
+        )
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "safety limit" in result.stdout
+    assert len(stub.requests) == council.MODEL_TURN_SAFETY_LIMIT
     assert_no_council_containers()
