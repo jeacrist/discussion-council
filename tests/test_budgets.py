@@ -211,3 +211,95 @@ def test_finish_analysis_is_not_blocked_by_the_budget(tmp_path):
         in result.stdout
     )
     assert len(stub.requests) == 1
+
+
+def test_wall_clock_deadline_stops_the_run(tmp_path):
+    """A seat whose model answers slower than the wall-clock budget is
+    stopped mid-review: the run ends, the seat is recorded as failed with a
+    wall-clock reason, Redis is torn down, and the exit code is 1."""
+    require_podman()
+    target = _target(tmp_path)
+    out = tmp_path / "out"
+    # Every turn stalls well past the 1s wall-clock, so the deadline fires
+    # while the seat is still mid-loop. The script is long enough that the
+    # deadline — not the script — is what stops the seat.
+    script = [{"tool_calls": READ, "delay": 0.5}] * 40
+
+    with ModelStub(script) as stub:
+        env = {
+            "COUNCIL_MODEL_URL": stub.base_url,
+            "COUNCIL_MODEL": "council-test-model",
+            "COUNCIL_WALL_CLOCK_SECONDS": "1",
+        }
+        result = run_council(
+            [
+                str(target),
+                "--seats", "security",
+                "--output-dir", str(out),
+            ],
+            extra_env=env,
+            timeout=120,
+        )
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "wall-clock" in result.stdout
+    assert "council: seat security: failed:" in result.stdout
+    assert_no_council_containers()
+
+
+def test_wall_clock_deadline_skips_remaining_seats(tmp_path):
+    """Once the wall-clock budget is gone the run stops: later seats do not
+    start, the summary still prints, and the exit code is 1."""
+    require_podman()
+    target = _target(tmp_path)
+    out = tmp_path / "out"
+    script = [{"tool_calls": READ, "delay": 0.5}] * 40
+
+    with ModelStub(script) as stub:
+        env = {
+            "COUNCIL_MODEL_URL": stub.base_url,
+            "COUNCIL_MODEL": "council-test-model",
+            "COUNCIL_WALL_CLOCK_SECONDS": "1",
+        }
+        result = run_council(
+            [
+                str(target),
+                "--seats", "security,architecture",
+                "--output-dir", str(out),
+            ],
+            extra_env=env,
+            timeout=120,
+        )
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "wall-clock" in result.stdout
+    # The first seat was attempted; the second never started.
+    assert "council: seat security:" in result.stdout
+    assert "council: seat architecture:" not in result.stdout
+    assert_no_council_containers()
+
+
+def test_invalid_wall_clock_is_refused_with_exit_2(tmp_path):
+    """A non-positive or unparsable COUNCIL_WALL_CLOCK_SECONDS is refused at
+    the front door, before any side effect, like every other bad input."""
+    require_podman()
+    target = _target(tmp_path)
+    out = tmp_path / "out"
+
+    with ModelStub([]) as stub:
+        for bad in ("0", "-5", "not-a-number"):
+            env = _stub_env(stub)
+            env["COUNCIL_WALL_CLOCK_SECONDS"] = bad
+            result = run_council(
+                [
+                    str(target),
+                    "--seats", "security",
+                    "--output-dir", str(out),
+                ],
+                extra_env=env,
+                timeout=120,
+            )
+            assert result.returncode == 2, result.stdout + result.stderr
+            assert "COUNCIL_WALL_CLOCK_SECONDS" in result.stderr
+            assert not out.exists()
+    assert_no_council_containers()

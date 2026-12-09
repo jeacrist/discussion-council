@@ -13,18 +13,25 @@ Script format: a list of turns, one per request index, in arrival order.
 - ``{"content": str, "reasoning_content": str | absent}``: a plain assistant
   turn; ``reasoning_content`` is included in the response so the council's
   handling of it can be observed.
-- ``list`` of ``{"name": str, "arguments": dict}``: a tool-call turn. The
-  response carries one native tool call per entry with a unique id, and
-  ``arguments`` serialized as a JSON string exactly like a real endpoint.
+- ``list`` of ``{"name": str, "arguments": dict | str}``: a tool-call turn.
+  The response carries one native tool call per entry with a unique id, and
+  ``arguments`` serialized as a JSON string exactly like a real endpoint —
+  unless ``arguments`` is already a ``str``, which is sent verbatim so a
+  test can script malformed JSON.
 - ``{"tool_calls": [...], "reasoning_content": str | absent,
   "finish_reason": str | absent}``: a tool-call turn in dict form, so a
   tool-call turn can also carry reasoning (the first non-None
   ``reasoning_content`` is attached to the message) or an explicit
   ``finish_reason`` such as ``"length"``.
+- ``{"http_error": int}``: the request is recorded, then answered with that
+  HTTP status and a JSON error body instead of a completion.
+- ``{"delay": float}`` (combined with any dict turn above): the stub sleeps
+  that many seconds before answering, so tests can run past a deadline.
 """
 
 import json
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
@@ -110,6 +117,25 @@ def _make_handler(stub):
             except ValueError:
                 body = {"_unparsed": raw.decode("utf-8", "replace")}
             turn = stub._record_and_turn(body)
+            if isinstance(turn, dict) and "delay" in turn:
+                time.sleep(turn["delay"])
+            if isinstance(turn, dict) and "http_error" in turn:
+                code = turn["http_error"]
+                payload = json.dumps(
+                    {
+                        "error": {
+                            "message": "stub server error %d" % code,
+                            "type": "server_error",
+                            "code": code,
+                        }
+                    }
+                ).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
             response = _response_for(stub, turn, body.get("model"))
             payload = json.dumps(response).encode()
             self.send_response(200)
@@ -125,13 +151,18 @@ def _make_handler(stub):
 
 
 def _tool_calls(stub, entries):
+    def arguments(entry):
+        raw = entry.get("arguments", {})
+        # A str is sent verbatim, so a test can script malformed JSON.
+        return raw if isinstance(raw, str) else json.dumps(raw)
+
     return [
         {
             "id": stub._next_call_id(),
             "type": "function",
             "function": {
                 "name": entry["name"],
-                "arguments": json.dumps(entry.get("arguments", {})),
+                "arguments": arguments(entry),
             },
         }
         for entry in entries

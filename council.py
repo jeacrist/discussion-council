@@ -40,6 +40,8 @@ MAX_LINES = 50000
 
 DEFAULT_SEATS = ["security", "architecture", "performance"]
 DEFAULT_TURN_CAP = 15
+DEFAULT_WALL_CLOCK_SECONDS = 600.0
+WALL_CLOCK_ENV = "COUNCIL_WALL_CLOCK_SECONDS"
 DEFAULT_REDIS_TTL = 3600
 DEFAULT_OUTPUT_DIR = "runs"
 
@@ -49,14 +51,13 @@ REDIS_IMAGE = "docker.io/library/redis:7-alpine"
 REDIS_STARTUP_TIMEOUT = 30  # seconds of PING retries before giving up
 
 # Seat loop: native OpenAI tool calling. The read tools (ticket 03) let a
-# seat inspect the target; tool-call budgets and the failure policy (04)
-# and parallel seats (05) arrive in later tickets.
+# seat inspect the target; the tool-call budget and the failure policy
+# (ticket 04) keep a seat bounded; parallel seats (05) arrive later.
 MODEL_MAX_TOKENS = 4096
 MODEL_TIMEOUT_SECONDS = 120
 MODEL_PREFLIGHT_TIMEOUT = 5
-# Provisional terminal guard until ticket 04 lands the tool-call budget and
-# the wall-clock kill switch: no seat may make more than this many model
-# requests in one run.
+# Backstop only: the tool-call budget and the wall-clock kill switch should
+# stop any runaway seat long before this many model requests.
 MODEL_TURN_SAFETY_LIMIT = 50
 FINDING_FIELDS = ("severity", "file", "line", "title", "evidence", "recommendation")
 FINDING_SEVERITIES = ("high", "medium", "low")
@@ -944,6 +945,27 @@ BUDGET_EXHAUSTED_ERROR = (
     "tool-call budget exhausted; only finish_analysis is available"
 )
 
+# The run's wall-clock kill switch fired: the seat was stopped mid-review.
+WALL_CLOCK_ERROR = (
+    "wall-clock limit of %g seconds reached; the seat was stopped mid-review"
+)
+
+
+class RunDeadline:
+    """The run's wall-clock kill switch: one monotonic deadline.
+
+    Built once at run start — covering model preflight, Redis bootstrap, and
+    every seat — and consulted before every model request and between
+    seats, so a slow model can never hold a run past its budget.
+    """
+
+    def __init__(self, seconds):
+        self.seconds = seconds
+        self._expires_at = time.monotonic() + seconds
+
+    def expired(self):
+        return time.monotonic() >= self._expires_at
+
 
 class ModelError(RuntimeError):
     """The model endpoint could not be reached or returned an unusable reply."""
@@ -1075,7 +1097,10 @@ def _report_finding(state, seat, arguments):
     return {"ok": True, "stored": record}
 
 
-def run_seat(seat, model, state, run_dir, brief, target, turn_cap=DEFAULT_TURN_CAP):
+def run_seat(
+    seat, model, state, run_dir, brief, target,
+    turn_cap=DEFAULT_TURN_CAP, deadline=None,
+):
     """Run one seat's model loop end to end; return its result dict.
 
     The system prompt is the specialist file plus the brief plus the output
@@ -1087,7 +1112,9 @@ def run_seat(seat, model, state, run_dir, brief, target, turn_cap=DEFAULT_TURN_C
     The tool-call budget (``turn_cap``) counts every dispatched tool call;
     ``finish_analysis`` is never blocked by it. At exhaustion the seat gets
     one forced-finish turn offering only ``finish_analysis``: answering it
-    ends the seat, anything else fails the seat with a clear reason.
+    ends the seat, anything else fails the seat with a clear reason. A
+    ``deadline`` (:class:`RunDeadline`) stops the seat wherever it is when
+    the wall-clock budget is gone.
     """
     specialist_path = CATALOG_DIR / ("%s.md" % seat)
     try:
@@ -1134,6 +1161,9 @@ def run_seat(seat, model, state, run_dir, brief, target, turn_cap=DEFAULT_TURN_C
     error = None
 
     while not finished and error is None and not budget_exhausted:
+        if deadline is not None and deadline.expired():
+            error = WALL_CLOCK_ERROR % deadline.seconds
+            break
         if turn_number >= MODEL_TURN_SAFETY_LIMIT:
             # A backstop: the tool-call budget should always stop a runaway
             # seat long before this many requests.
@@ -1239,6 +1269,10 @@ def run_seat(seat, model, state, run_dir, brief, target, turn_cap=DEFAULT_TURN_C
 
         if not budget_exhausted:
             continue
+
+        if deadline is not None and deadline.expired():
+            error = WALL_CLOCK_ERROR % deadline.seconds
+            break
 
         # One forced-finish turn: the seat may no longer dispatch analysis
         # tool calls, only finish_analysis.
@@ -1356,6 +1390,7 @@ def run(args, seats=None):
     run_id = make_run_id()
     container_name = "council-redis-%s" % run_id
     started = time.monotonic()
+    deadline = RunDeadline(args.wall_clock_seconds)
 
     client = None
     state = None
@@ -1427,6 +1462,7 @@ def run(args, seats=None):
             result = run_seat(
                 seat, model, state, run_dir, brief, args.target,
                 turn_cap=args.turn_cap,
+                deadline=deadline,
             )
             results.append(result)
             if result["status"] == "done" or result["findings"]:
@@ -1435,6 +1471,9 @@ def run(args, seats=None):
                 render_findings(
                     result["findings"], findings_dir / ("%s.md" % seat)
                 )
+            if deadline.expired():
+                # The wall-clock budget is gone: remaining seats do not run.
+                break
 
         state.set("phase", "teardown")
 
@@ -1479,6 +1518,19 @@ def main(argv=None):
     if args.turn_cap <= 0:
         refuse("--turn-cap must be a positive integer (the per-seat tool-call "
                "budget); got %d" % args.turn_cap)
+
+    wall_clock_raw = os.environ.get(WALL_CLOCK_ENV, "").strip()
+    try:
+        wall_clock_seconds = float(
+            wall_clock_raw if wall_clock_raw else DEFAULT_WALL_CLOCK_SECONDS
+        )
+    except ValueError:
+        wall_clock_seconds = float("nan")
+    if not wall_clock_seconds > 0:
+        refuse("%s must be a positive number of seconds (the run's "
+               "wall-clock kill switch); got %r"
+               % (WALL_CLOCK_ENV, os.environ.get(WALL_CLOCK_ENV)))
+    args.wall_clock_seconds = wall_clock_seconds
 
     if args.target is None:
         refuse("missing target repository: pass the path to the repo to review "
