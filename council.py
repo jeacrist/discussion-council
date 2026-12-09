@@ -46,9 +46,9 @@ DEFAULT_OUTPUT_DIR = "runs"
 REDIS_IMAGE = "docker.io/library/redis:7-alpine"
 REDIS_STARTUP_TIMEOUT = 30  # seconds of PING retries before giving up
 
-# Seat loop (ticket 02): native OpenAI tool calling with exactly two tools.
-# Read tools (03), tool-call budgets and the failure policy (04), and
-# parallel seats (05) arrive in later tickets.
+# Seat loop: native OpenAI tool calling. The read tools (ticket 03) let a
+# seat inspect the target; tool-call budgets and the failure policy (04)
+# and parallel seats (05) arrive in later tickets.
 MODEL_MAX_TOKENS = 4096
 MODEL_TIMEOUT_SECONDS = 120
 MODEL_PREFLIGHT_TIMEOUT = 5
@@ -59,6 +59,32 @@ MODEL_TURN_SAFETY_LIMIT = 50
 FINDING_FIELDS = ("severity", "file", "line", "title", "evidence", "recommendation")
 FINDING_SEVERITIES = ("high", "medium", "low")
 SEVERITY_RANK = {"high": 0, "medium": 1, "low": 2}
+
+LIST_DIR_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "list_dir",
+        "description": (
+            "List the entries of a directory in the target repository, "
+            "sorted by name. Each entry carries its name, its type (file, "
+            "dir, or symlink), and the size of files. Refuses paths outside "
+            "the target root and junk directories."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": (
+                        "directory to list, relative to the target root "
+                        "(default: the target root)"
+                    ),
+                },
+            },
+            "required": [],
+        },
+    },
+}
 
 REPORT_FINDING_TOOL = {
     "type": "function",
@@ -112,11 +138,80 @@ FINISH_ANALYSIS_TOOL = {
     },
 }
 
-SEAT_TOOLS = [REPORT_FINDING_TOOL, FINISH_ANALYSIS_TOOL]
+SEAT_TOOLS = [LIST_DIR_TOOL, REPORT_FINDING_TOOL, FINISH_ANALYSIS_TOOL]
+
+# Read-tool execution (ticket 03). The executor is a small interface over
+# path resolution, guards, and caps, scoped to one target root: it answers
+# every call with a JSON result dict and never raises into the seat loop.
+READ_TOOL_NAMES = ("list_dir",)
+
+
+class ToolPathRefused(Exception):
+    """A tool path was refused: outside the target or in an excluded directory."""
+
+
+class ToolExecutor:
+    """The read tools, scoped to one target root (ticket 03).
+
+    Interface: ``execute(name, arguments)`` returns a JSON-ready result
+    dict — ``{"ok": true, ...}`` or ``{"ok": false, "error": ...}``. Every
+    guard (realpath containment, junk directories, binary files) and cap
+    sits behind that one method, and the executor never raises into the
+    seat loop: a bad request is a tool result the model can correct.
+    """
+
+    def __init__(self, target):
+        self.root = os.path.realpath(target)
+
+    def execute(self, name, arguments):
+        handler = {
+            "list_dir": self._list_dir,
+        }.get(name)
+        if handler is None:
+            return {"ok": False, "error": "unknown read tool %r" % (name,)}
+        try:
+            return handler(arguments)
+        except ToolPathRefused as error:
+            return {"ok": False, "error": str(error)}
+        except (OSError, TypeError, ValueError) as error:
+            return {"ok": False, "error": "%s failed: %s" % (name, error)}
+
+    def _resolve(self, given):
+        """Resolve a tool-supplied path against the target root.
+
+        Returns ``(real_path, rel_path)``; rel_path uses "/" separators and
+        is "." for the target root itself.
+        """
+        if not isinstance(given, str):
+            raise ToolPathRefused("path must be a string; got %r" % (given,))
+        real = os.path.realpath(os.path.join(self.root, given))
+        rel = os.path.relpath(real, self.root).replace(os.sep, "/")
+        return real, rel
+
+    def _list_dir(self, arguments):
+        real, rel = self._resolve(arguments.get("path", "."))
+        if not os.path.isdir(real):
+            return {"ok": False, "error": "not a directory: %s" % rel}
+        entries = []
+        for name in sorted(os.listdir(real)):
+            path = os.path.join(real, name)
+            if os.path.islink(path):
+                entries.append({"name": name, "type": "symlink"})
+            elif os.path.isdir(path):
+                entries.append({"name": name, "type": "dir"})
+            else:
+                try:
+                    size = os.path.getsize(path)
+                except OSError:
+                    size = None
+                entries.append({"name": name, "type": "file", "size": size})
+        return {"ok": True, "path": rel, "entries": entries}
 
 OUTPUT_RULES = """## Output rules
 
-- You have exactly two tools: `report_finding` and `finish_analysis`.
+- You have three tools: `list_dir`, `report_finding`, and `finish_analysis`.
+- Use `list_dir` to inspect the target; its paths are relative to the
+  target root.
 - Call `report_finding` once per finding. `file` is a path relative to the
   target root; `line` is 1-based.
 - Severity: high = correctness/security bug or data loss; medium = real
@@ -736,11 +831,12 @@ def _report_finding(state, seat, arguments):
     return {"ok": True, "stored": record}
 
 
-def run_seat(seat, model, state, run_dir, brief):
+def run_seat(seat, model, state, run_dir, brief, target):
     """Run one seat's model loop end to end; return its result dict.
 
     The system prompt is the specialist file plus the brief plus the output
-    rules; tool schemas travel in the API ``tools`` field. Findings are
+    rules; tool schemas travel in the API ``tools`` field. Read tools are
+    executed by a :class:`ToolExecutor` scoped to ``target``. Findings are
     stored under ``findings:<seat>`` and the seat status under
     ``status:<seat>``. A ``ModelError`` fails just this seat.
     """
@@ -779,6 +875,7 @@ def run_seat(seat, model, state, run_dir, brief):
     )
 
     reasoning_path = run_dir / ("%s.reasoning.log" % seat)
+    executor = ToolExecutor(target)
     tool_calls = 0
     turn_number = 0
     finished = False
@@ -846,11 +943,18 @@ def run_seat(seat, model, state, run_dir, brief):
                 }
             elif name == "report_finding":
                 result = _report_finding(state, seat, arguments)
+            elif name in READ_TOOL_NAMES:
+                result = executor.execute(name, arguments)
             else:
                 result = {
                     "ok": False,
-                    "error": "unknown tool %r; available tools: report_finding, "
-                    "finish_analysis" % (name,),
+                    "error": "unknown tool %r; available tools: %s"
+                    % (
+                        name,
+                        ", ".join(
+                            READ_TOOL_NAMES + ("report_finding", "finish_analysis")
+                        ),
+                    ),
                 }
             messages.append(
                 {
@@ -1008,7 +1112,7 @@ def run(args, seats=None):
         state.set("phase", "analyze")
         results = []
         for seat in seats:
-            result = run_seat(seat, model, state, run_dir, brief)
+            result = run_seat(seat, model, state, run_dir, brief, args.target)
             results.append(result)
             if result["status"] == "done" or result["findings"]:
                 findings_dir = run_dir / "findings"

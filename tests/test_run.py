@@ -182,8 +182,8 @@ def test_seat_reports_findings_end_to_end(tmp_path):
     assert_no_council_containers()
 
     # The request stream: the brief and the output rules reached the system
-    # prompt, the two seat tools travel in the API tools field, and the call
-    # is deterministic with an explicit token cap.
+    # prompt, the seat tools travel in the API tools field, and the call is
+    # deterministic with an explicit token cap.
     first = stub.requests[0]
     system = first["messages"][0]["content"]
     assert system.startswith("# Security specialist")
@@ -194,6 +194,7 @@ def test_seat_reports_findings_end_to_end(tmp_path):
     assert first["temperature"] == 0.0
     assert first["max_tokens"] == council.MODEL_MAX_TOKENS
     assert [tool["function"]["name"] for tool in first["tools"]] == [
+        "list_dir",
         "report_finding",
         "finish_analysis",
     ]
