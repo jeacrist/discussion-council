@@ -336,3 +336,28 @@ def test_grep_stops_at_the_match_cap(tmp_path):
     # Deterministic: the first 100 hits in sorted file-then-line order.
     assert grep["matches"][0] == "many.py:1: NEEDLE_0"
     assert grep["matches"][-1] == "many.py:100: NEEDLE_99"
+
+
+def test_a_tool_error_does_not_end_the_seat(tmp_path):
+    """A refused call comes back as an error result, and the seat keeps
+    going: it reaches finish_analysis, and the run reports the seat done
+    rather than failed."""
+    require_podman()
+    (tmp_path / "secret.txt").write_text("TOP SECRET\n")
+    repo = _target(tmp_path)
+    script = [
+        [{"name": "read_file", "arguments": {"path": "../secret.txt"}}],
+        FINISH,
+    ]
+
+    result, requests = _run_seated(tmp_path, script, target=repo)
+
+    refused = _tool_results(requests[1])[0]
+    assert refused["ok"] is False
+    assert "TOP SECRET" not in json.dumps(refused)
+    # Exactly two model turns: the refused call and finish_analysis. Had the
+    # error ended the seat, the run would report it failed instead.
+    assert len(requests) == 2
+    assert result.returncode == 1  # finished, but reported no finding
+    assert "seat security: done" in result.stdout
+    assert "failed" not in result.stdout
