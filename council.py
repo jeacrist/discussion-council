@@ -242,11 +242,23 @@ class ToolExecutor:
         """Resolve a tool-supplied path against the target root.
 
         Returns ``(real_path, rel_path)``; rel_path uses "/" separators and
-        is "." for the target root itself.
+        is "." for the target root itself. Both sides go through realpath,
+        so ``..`` traversal, absolute paths outside the target, and symlinks
+        leaving the root are all refused by one containment check — a
+        commonpath comparison, never a string prefix.
         """
         if not isinstance(given, str):
             raise ToolPathRefused("path must be a string; got %r" % (given,))
         real = os.path.realpath(os.path.join(self.root, given))
+        try:
+            contained = os.path.commonpath([self.root, real]) == self.root
+        except ValueError:  # mixed absolute/relative cannot occur on one side
+            contained = False
+        if not contained:
+            raise ToolPathRefused(
+                "path %r resolves outside the target root; tool paths must "
+                "stay inside it" % (given,)
+            )
         rel = os.path.relpath(real, self.root).replace(os.sep, "/")
         return real, rel
 

@@ -168,3 +168,52 @@ def test_grep_with_an_invalid_pattern_returns_an_error(tmp_path):
     grep = _tool_results(requests[1])[0]
     assert grep["ok"] is False
     assert "pattern" in grep["error"]
+
+
+def test_dot_dot_traversal_is_refused_without_leaking_content(tmp_path):
+    require_podman()
+    secret = tmp_path / "secret.txt"
+    secret.write_text("TOP SECRET CONTENT\n")
+    repo = _target(tmp_path)
+    script = [
+        [{"name": "read_file", "arguments": {"path": "../secret.txt"}}],
+        FINISH,
+    ]
+
+    result, requests = _run_seated(tmp_path, script, target=repo)
+
+    reading = _tool_results(requests[1])[0]
+    assert reading["ok"] is False
+    assert "TOP SECRET CONTENT" not in json.dumps(reading)
+
+
+def test_absolute_path_outside_the_target_is_refused(tmp_path):
+    require_podman()
+    script = [
+        [{"name": "read_file", "arguments": {"path": "/etc/passwd"}}],
+        FINISH,
+    ]
+
+    result, requests = _run_seated(tmp_path, script)
+
+    reading = _tool_results(requests[1])[0]
+    assert reading["ok"] is False
+    assert "root:" not in json.dumps(reading)  # no passwd content leaked
+
+
+def test_symlink_leaving_the_root_is_refused(tmp_path):
+    require_podman()
+    outside = tmp_path / "outside.txt"
+    outside.write_text("OUTSIDE THE ROOT\n")
+    repo = _target(tmp_path)
+    (repo / "escape.txt").symlink_to(outside)
+    script = [
+        [{"name": "read_file", "arguments": {"path": "escape.txt"}}],
+        FINISH,
+    ]
+
+    result, requests = _run_seated(tmp_path, script, target=repo)
+
+    reading = _tool_results(requests[1])[0]
+    assert reading["ok"] is False
+    assert "OUTSIDE THE ROOT" not in json.dumps(reading)
