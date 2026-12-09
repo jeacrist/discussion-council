@@ -1,0 +1,106 @@
+"""Contract tests for the scripted model stub shared by run tests.
+
+The stub replaces the external model server at the agreed seam: it serves
+canned OpenAI chat-completion responses per request index and records every
+request body so tests can assert what the council was sent.
+"""
+
+import json
+
+from model_stub import ModelStub
+
+
+def _post(base_url, payload):
+    """Minimal client: POST a JSON payload, return the parsed response."""
+    import urllib.request
+
+    request = urllib.request.Request(
+        base_url + "/chat/completions",
+        data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(request, timeout=10) as response:
+        return json.loads(response.read())
+
+
+def _payload():
+    return {"model": "stub-model", "messages": [{"role": "user", "content": "hi"}]}
+
+
+def test_stub_records_request_bodies_in_order():
+    with ModelStub([]) as stub:
+        _post(stub.base_url, {"model": "m", "messages": [{"role": "user", "content": "one"}]})
+        _post(stub.base_url, {"model": "m", "messages": [{"role": "user", "content": "two"}]})
+
+    assert [body["messages"][0]["content"] for body in stub.requests] == ["one", "two"]
+
+
+def test_stub_serves_scripted_tool_call_then_content_then_default_stop():
+    script = [
+        [{"name": "report_finding", "arguments": {"severity": "low"}}],
+        {"content": "done thinking", "reasoning_content": "internal"},
+    ]
+    with ModelStub(script) as stub:
+        first = _post(stub.base_url, _payload())
+        second = _post(stub.base_url, _payload())
+        third = _post(stub.base_url, _payload())  # beyond the script
+
+    message = first["choices"][0]["message"]
+    assert first["choices"][0]["finish_reason"] == "tool_calls"
+    assert message["content"] is None
+    call = message["tool_calls"][0]
+    assert call["type"] == "function"
+    assert call["function"]["name"] == "report_finding"
+    assert json.loads(call["function"]["arguments"]) == {"severity": "low"}
+
+    assert second["choices"][0]["finish_reason"] == "stop"
+    assert second["choices"][0]["message"]["content"] == "done thinking"
+    assert second["choices"][0]["message"]["reasoning_content"] == "internal"
+
+    assert third["choices"][0]["finish_reason"] == "stop"
+    assert third["choices"][0]["message"]["content"] == ""
+
+
+def test_tool_call_ids_are_unique_across_requests():
+    script = [
+        [{"name": "finish_analysis", "arguments": {}}],
+        [{"name": "finish_analysis", "arguments": {}}],
+    ]
+    with ModelStub(script) as stub:
+        first = _post(stub.base_url, _payload())
+        second = _post(stub.base_url, _payload())
+
+    ids = [
+        first["choices"][0]["message"]["tool_calls"][0]["id"],
+        second["choices"][0]["message"]["tool_calls"][0]["id"],
+    ]
+    assert len(set(ids)) == 2
+
+
+def test_stub_response_shape_is_openai_compatible():
+    with ModelStub([None]) as stub:
+        response = _post(stub.base_url, _payload())
+
+    assert response["object"] == "chat.completion"
+    assert response["model"] == "stub-model"
+    assert isinstance(response["id"], str) and response["id"]
+    assert response["choices"][0]["index"] == 0
+    assert response["choices"][0]["message"]["role"] == "assistant"
+
+
+def test_stub_server_stops_when_context_exits():
+    import socket
+    from urllib.parse import urlparse
+
+    with ModelStub([]) as stub:
+        port = urlparse(stub.base_url).port
+        _post(stub.base_url, _payload())
+
+    with socket.socket() as probe:
+        probe.settimeout(2)
+        try:
+            probe.connect(("127.0.0.1", port))
+        except OSError:
+            pass  # expected: the stub is gone
+        else:
+            raise AssertionError("stub server still accepting connections after exit")

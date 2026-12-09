@@ -1,0 +1,134 @@
+"""A scripted, OpenAI-compatible model server for the test seam.
+
+The stub replaces the external model server: it serves canned chat
+completions per request index and records every request body so tests can
+assert what the council was actually sent. It is deliberately dumb — the
+script decides each response, and anything past the end of the script is an
+empty ``stop`` turn so a runaway seat loop cannot hang a test.
+
+Script format: a list of turns, one per request index, in arrival order.
+
+- ``None`` or end-of-script: an empty assistant message, finish_reason
+  ``stop`` (the default past the script).
+- ``{"content": str, "reasoning_content": str | absent}``: a plain assistant
+  turn; ``reasoning_content`` is included in the response so the council's
+  handling of it can be observed.
+- ``list`` of ``{"name": str, "arguments": dict}``: a tool-call turn. The
+  response carries one native tool call per entry with a unique id, and
+  ``arguments`` serialized as a JSON string exactly like a real endpoint.
+"""
+
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+class ModelStub:
+    """Context-managed stub server. While active, ``base_url`` is the
+    OpenAI-compatible endpoint (``http://127.0.0.1:<port>/v1``) and
+    ``requests`` holds every parsed request body, in arrival order."""
+
+    def __init__(self, script):
+        self.script = list(script)
+        self.requests = []
+        self._lock = threading.Lock()
+        self._call_seq = 0
+        self._server = None
+        self._thread = None
+
+    # -- public surface ----------------------------------------------------
+
+    @property
+    def base_url(self):
+        host, port = self._server.server_address[:2]
+        return "http://%s:%d/v1" % (host, port)
+
+    def __enter__(self):
+        handler = _make_handler(self)
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        self._thread = threading.Thread(
+            target=self._server.serve_forever, name="model-stub", daemon=True
+        )
+        self._thread.start()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=10)
+        return False
+
+    # -- internals ---------------------------------------------------------
+
+    def _record_and_turn(self, body):
+        """Record the request and return the turn scripted for it, atomically."""
+        with self._lock:
+            index = len(self.requests)
+            self.requests.append(body)
+        if index >= len(self.script):
+            return None
+        return self.script[index]
+
+    def _next_call_id(self):
+        with self._lock:
+            self._call_seq += 1
+            return "call_%d" % (self._call_seq - 1)
+
+
+def _make_handler(stub):
+    class _Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self):  # noqa: N802 (http.server API)
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(length)
+            try:
+                body = json.loads(raw)
+            except ValueError:
+                body = {"_unparsed": raw.decode("utf-8", "replace")}
+            turn = stub._record_and_turn(body)
+            response = _response_for(stub, turn, body.get("model"))
+            payload = json.dumps(response).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, fmt, *args):
+            pass  # keep test output clean
+
+    return _Handler
+
+
+def _response_for(stub, turn, model):
+    if turn is None:
+        message = {"role": "assistant", "content": ""}
+        finish = "stop"
+    elif isinstance(turn, list):
+        calls = []
+        for entry in turn:
+            calls.append(
+                {
+                    "id": stub._next_call_id(),
+                    "type": "function",
+                    "function": {
+                        "name": entry["name"],
+                        "arguments": json.dumps(entry.get("arguments", {})),
+                    },
+                }
+            )
+        message = {"role": "assistant", "content": None, "tool_calls": calls}
+        finish = "tool_calls"
+    else:
+        message = {"role": "assistant", "content": turn.get("content", "")}
+        if "reasoning_content" in turn:
+            message["reasoning_content"] = turn["reasoning_content"]
+        finish = "stop"
+    return {
+        "id": "chatcmpl-stub",
+        "object": "chat.completion",
+        "model": model or "stub-model",
+        "choices": [{"index": 0, "message": message, "finish_reason": finish}],
+        "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+    }
