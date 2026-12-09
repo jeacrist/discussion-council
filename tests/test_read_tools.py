@@ -217,3 +217,61 @@ def test_symlink_leaving_the_root_is_refused(tmp_path):
     reading = _tool_results(requests[1])[0]
     assert reading["ok"] is False
     assert "OUTSIDE THE ROOT" not in json.dumps(reading)
+
+
+def test_all_excluded_directories_are_refused(tmp_path):
+    """One scenario per junk directory, in a single tool-call turn: every
+    excluded name comes back refused, even when it holds readable content."""
+    require_podman()
+    repo = _target(tmp_path)
+    junk = (".git", "node_modules", "venv", ".venv", "env", "vendor", "dist", "build")
+    for name in junk:
+        (repo / name).mkdir()
+        (repo / name / "marker.txt").write_text("NEVER READ ME\n")
+    script = [
+        {"tool_calls": [{"name": "list_dir", "arguments": {"path": name}} for name in junk]},
+        FINISH,
+    ]
+
+    result, requests = _run_seated(tmp_path, script, target=repo)
+
+    listings = _tool_results(requests[1])
+    assert len(listings) == len(junk)
+    for listing in listings:
+        assert listing["ok"] is False
+        assert "excluded" in listing["error"]
+        assert "NEVER READ ME" not in json.dumps(listing)
+
+
+def test_read_file_refuses_binary_content(tmp_path):
+    require_podman()
+    repo = _target(tmp_path)
+    (repo / "blob.bin").write_bytes(b"PNG\x00\x00\x00\r\n\x1aBINARY\x00data")
+    script = [
+        [{"name": "read_file", "arguments": {"path": "blob.bin"}}],
+        FINISH,
+    ]
+
+    result, requests = _run_seated(tmp_path, script, target=repo)
+
+    reading = _tool_results(requests[1])[0]
+    assert reading["ok"] is False
+    assert "binary" in reading["error"].lower()
+    assert "BINARY" not in json.dumps(reading)
+
+
+def test_grep_skips_binary_files(tmp_path):
+    require_podman()
+    repo = _target(tmp_path)
+    (repo / "blob.bin").write_bytes(b"needle\x00hidden")
+    (repo / "text.py").write_text("needle in text\n")
+    script = [
+        [{"name": "grep", "arguments": {"pattern": "needle"}}],
+        FINISH,
+    ]
+
+    result, requests = _run_seated(tmp_path, script, target=repo)
+
+    grep = _tool_results(requests[1])[0]
+    assert grep["ok"] is True
+    assert grep["matches"] == ["text.py:1: needle in text"]

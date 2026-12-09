@@ -245,7 +245,9 @@ class ToolExecutor:
         is "." for the target root itself. Both sides go through realpath,
         so ``..`` traversal, absolute paths outside the target, and symlinks
         leaving the root are all refused by one containment check — a
-        commonpath comparison, never a string prefix.
+        commonpath comparison, never a string prefix. Paths inside an
+        excluded directory (.git, node_modules, virtualenvs, vendor,
+        dist/build output) are refused by component, on the resolved path.
         """
         if not isinstance(given, str):
             raise ToolPathRefused("path must be a string; got %r" % (given,))
@@ -260,6 +262,12 @@ class ToolExecutor:
                 "stay inside it" % (given,)
             )
         rel = os.path.relpath(real, self.root).replace(os.sep, "/")
+        for part in rel.split("/"):
+            if part in EXCLUDED_DIRS:
+                raise ToolPathRefused(
+                    "path %r is inside excluded directory %r; excluded "
+                    "directories: %s" % (given, part, EXCLUDED_NOTE)
+                )
         return real, rel
 
     def _list_dir(self, arguments):
@@ -290,6 +298,11 @@ class ToolExecutor:
             return {"ok": False, "error": "not a file: %s" % rel}
         with open(real, "rb") as handle:
             data = handle.read()
+        if b"\x00" in data:
+            return {
+                "ok": False,
+                "error": "refusing binary file (contains NUL bytes): %s" % rel,
+            }
         text = data.decode("utf-8", errors="replace")
         return {
             "ok": True,
@@ -330,6 +343,8 @@ class ToolExecutor:
                     data = handle.read()
             except OSError:
                 continue
+            if b"\x00" in data:
+                continue  # binary files are not searched
             text = data.decode("utf-8", errors="replace")
             match_rel = os.path.relpath(path, self.root).replace(os.sep, "/")
             for number, line in enumerate(text.splitlines(), start=1):
