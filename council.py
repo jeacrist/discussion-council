@@ -1389,6 +1389,10 @@ def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
 
+    if args.turn_cap <= 0:
+        refuse("--turn-cap must be a positive integer (the per-seat tool-call "
+               "budget); got %d" % args.turn_cap)
+
     if args.target is None:
         refuse("missing target repository: pass the path to the repo to review "
                "(council.py <repo-path>)")
