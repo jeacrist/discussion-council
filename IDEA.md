@@ -1,8 +1,9 @@
 # Council — a self-contained multi-agent codebase review board
 
-> Status: conception settled (2026-12-09, by interview); still no code. Vocabulary
-> lives in `GLOSSARY.md`; the two load-bearing decisions in `docs/adr/0001` and
-> `docs/adr/0002`. This file is the blueprint.
+> Status: conception settled (2026-12-09, by interview); MVP implemented through
+> ticket 05. Vocabulary lives in `GLOSSARY.md`; the load-bearing decisions in
+> `docs/adr/0001`–`0003`. This file is the blueprint; ADR-0003 records that the
+> one-script deliverable is a package behind an unchanged `council.py` entrypoint.
 
 ## One-line pitch
 
