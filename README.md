@@ -6,18 +6,25 @@ for the MVP specification.
 
 ## Current state
 
-Ticket 04 (budgets and honest failure): every seat's model loop is bounded by
-the `--turn-cap` tool-call budget — each dispatched tool call counts, and at
-exhaustion the seat gets one forced-finish turn offering only
-`finish_analysis` — and the whole run by the `COUNCIL_WALL_CLOCK_SECONDS`
-wall-clock kill switch. Model errors, ignored forced finishes, and runaway
-turns fail a single seat without aborting the run; malformed tool arguments
-and truncated turns are recorded as failed turns. Tickets 01–03 still stand:
-the front door validates and refuses unusable runs; a valid run bootstraps an
-ephemeral Redis via podman, builds the deterministic target brief, runs each
-seat's model loop (native tool calling with the read tools), renders the
-findings and reasoning log, and teardown removes the container. Seats run one
-at a time; parallel seats arrive in ticket 05.
+Ticket 05 (parallel seats and events): the seats run concurrently as asyncio
+tasks — each keeping its own status hash, findings list, budget, and
+artifacts, with a failing seat never cancelling the others and the shared
+wall-clock deadline bounding all of them. Phase transitions and
+seat-status changes are published as JSON on the run's event channel, the
+summary aggregates severity counts across all seats, and the exit rule is
+per seat: 0 only when every seat finished and reported at least one
+finding. Ticket 04 (budgets and honest failure) still stands: every seat's
+model loop is bounded by the `--turn-cap` tool-call budget — each
+dispatched tool call counts, and at exhaustion the seat gets one
+forced-finish turn offering only `finish_analysis` — and the whole run by
+the `COUNCIL_WALL_CLOCK_SECONDS` wall-clock kill switch. Model errors,
+ignored forced finishes, and runaway turns fail a single seat without
+aborting the run; malformed tool arguments and truncated turns are recorded
+as failed turns. Tickets 01–03 still stand: the front door validates and
+refuses unusable runs; a valid run bootstraps an ephemeral Redis via
+podman, builds the deterministic target brief, runs each seat's model loop
+(native tool calling with the read tools), renders the findings and
+reasoning log, and teardown removes the container.
 
 ## Usage
 
@@ -98,12 +105,13 @@ Every seat is bounded twice, and the whole run once:
   line counts the forced-finish call too, so a budget-exhausted seat reports
   one call more than its cap.
 - **Wall-clock kill switch** (`COUNCIL_WALL_CLOCK_SECONDS`, default 600):
-  the run's total deadline, checked before every model request and between
-  seats, with each request's socket timeout capped by the time remaining. When
-  it expires, the current seat is stopped with a wall-clock failure reason,
-  the remaining seats are recorded as failed without starting, Redis is torn
-  down, and the summary still prints — exit 1. A non-positive, infinite, or
-  unparsable value is refused at the front door (exit 2).
+  the run's total deadline, shared by every seat and checked before every
+  model request, with each request's socket timeout capped by the time
+  remaining. When it expires, seats still running are stopped with a
+  wall-clock failure reason, seats that have not started are recorded as
+  failed without starting, Redis is torn down, and the summary still prints
+  — exit 1. A non-positive, infinite, or unparsable value is refused at the
+  front door (exit 2).
 - **No retries**: a model HTTP or transport error fails only its seat; the
   run continues with the remaining seats and exits 1. The failed request is
   never retried.
@@ -117,6 +125,35 @@ The provisional 50-request safety limit remains only as a backstop: with the
 budget in place it can fire solely when a seat keeps producing unusable
 turns without ever dispatching a tool call.
 
+## Parallel seats and events
+
+The selected seats run concurrently: one asyncio task per seat, gathered
+together, with only the blocking model request leaving the event loop. Each
+seat keeps its own status hash, findings list, tool-call budget, and
+artifacts; a seat that fails — a model error, an ignored forced finish, a
+wall-clock stop — is recorded as failed while the other seats run to
+completion. All seats share the run's single wall-clock deadline.
+
+Phase transitions and seat-status changes are published as small JSON
+messages on the run's pub/sub channel `council:<run-id>:events`:
+
+- a phase event for each of `bootstrap`, `brief`, `analyze`, `teardown`;
+- a seat event for each status change (`running`, `done`, `failed`),
+  carrying the seat, its status, its tool-call count, and — when it failed
+  — the error.
+
+Events carry no file contents and no reasoning. The channel is pub/sub: no
+keys, no TTL, nothing to clean up. To watch a run live, subscribe from a
+second terminal while it is in flight (the container is removed at
+teardown):
+
+```
+podman exec council-redis-<run-id> redis-cli SUBSCRIBE council:<run-id>:events
+```
+
+The summary prints one line per seat, then one aggregate line across all
+seats — e.g. `council: findings: 3 total (1 high / 1 medium / 1 low)`.
+
 ## Artifacts
 
 Each run writes under `<output-dir>/<run-id>/`:
@@ -128,14 +165,17 @@ Each run writes under `<output-dir>/<run-id>/`:
   to the model.
 
 State lives only in the run's Redis keys under `council:<run-id>:`, deleted
-during teardown; the Redis container is `--rm` and removed with the run.
+during teardown; the event channel is pub/sub, not a key, and needs no
+cleanup. The Redis container is `--rm` and removed with the run.
 
 ## Exit codes
 
-- `0` — every seat finished and at least one finding was reported.
-- `1` — the run completed but degraded: a seat failed mid-run (an HTTP error
-  from the model, an ignored forced finish, a wall-clock stop, or a safety
-  limit) or no findings were reported at all.
+- `0` — every seat finished (done) and every seat reported at least one
+  finding.
+- `1` — the run completed but degraded: a seat failed (an HTTP error from
+  the model, an ignored forced finish, a wall-clock stop, or a safety
+  limit), a seat was skipped because the deadline was already spent, or any
+  seat — even a done one — reported no findings.
 - `2` — the run could not start: bad target, unknown seat, missing model
   configuration, an unreachable model endpoint, a non-positive `--turn-cap`
   or `COUNCIL_WALL_CLOCK_SECONDS`, or Redis bootstrap failure.
