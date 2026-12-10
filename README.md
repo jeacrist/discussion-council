@@ -6,7 +6,8 @@ for the MVP specification.
 
 ## Current state
 
-Ticket 05 (parallel seats and events): the seats run concurrently as asyncio
+Ticket 05 (parallel seats and events), an MVP ticket — distinct from the
+`council-package` tracker's ticket 05: the seats run concurrently as asyncio
 tasks — each keeping its own status hash, findings list, budget, and
 artifacts, with a failing seat never cancelling the others and the shared
 wall-clock deadline bounding all of them. Phase transitions and
