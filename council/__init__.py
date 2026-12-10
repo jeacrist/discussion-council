@@ -14,7 +14,6 @@ run. Phase and seat-status changes are published on the run's event channel.
 
 import argparse
 import asyncio
-import json
 import math
 import os
 import signal
@@ -32,23 +31,6 @@ from .target import (
     _walk_target,
     _countable_path,
 )
-from .tools import (
-    GREP_TOOL,
-    LIST_DIR_TOOL,
-    READ_FILE_TOOL,
-    READ_TOOL_NAMES,
-    READ_MAX_LINES,
-    READ_MAX_BYTES,
-    READ_TRUNCATION_MARKER,
-    GREP_MAX_MATCHES,
-    GREP_LINE_TEXT_LIMIT,
-    GREP_MAX_LINE_BYTES,
-    GREP_TIME_BUDGET_SECONDS,
-    ToolExecutor,
-    ToolPathRefused,
-    _GrepTimeout,
-    _raise_grep_timeout,
-)
 from .redis import (
     DEFAULT_REDIS_TTL,
     BootstrapError,
@@ -64,31 +46,16 @@ from .brief import (
 )
 from .model import (
     MODEL_MAX_TOKENS,
-    MODEL_TIMEOUT_SECONDS,
-    MODEL_TURN_SAFETY_LIMIT,
     ModelClient,
     ModelError,
 )
 from .seat import (
     CATALOG_DIR,
     DEFAULT_TURN_CAP,
-    FINDING_FIELDS,
     FINDING_SEVERITIES,
-    REPORT_FINDING_TOOL,
-    FINISH_ANALYSIS_TOOL,
-    SEAT_TOOLS,
-    KICKOFF_MESSAGE,
-    OUTPUT_RULES,
-    TRUNCATION_NOTE,
-    BUDGET_NOTE,
-    BUDGET_EXHAUSTED_ERROR,
-    WALL_CLOCK_ERROR,
     WALL_CLOCK_SKIPPED,
     RunDeadline,
     run_seat,
-    _append_reasoning,
-    _parse_tool_arguments,
-    _report_finding,
     _utc_now,
 )
 

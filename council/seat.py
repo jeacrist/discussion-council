@@ -16,7 +16,6 @@ from .tools import (
 from .model import (
     MODEL_TIMEOUT_SECONDS,
     MODEL_TURN_SAFETY_LIMIT,
-    ModelClient,
     ModelError,
 )
 
