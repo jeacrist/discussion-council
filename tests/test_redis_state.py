@@ -88,6 +88,29 @@ def test_write_refreshes_ttl(store):
     assert second > mid
 
 
+def test_hset_and_rpush_also_refresh_ttl(store):
+    """The rule is every write: the seat status hash and the findings list
+    reset their key's countdown just like a plain set does."""
+    state = store.make(ttl=4)
+    state.hset("status:security", {"status": "running"})
+    time.sleep(1.5)
+    h_mid = store.client.ttl(state.key("status:security"))
+    state.hset("status:security", {"status": "done"})
+    h_after = store.client.ttl(state.key("status:security"))
+
+    assert 0 < h_mid < 4
+    assert h_after > h_mid
+
+    state.rpush("findings:security", "{}")
+    time.sleep(1.5)
+    r_mid = store.client.ttl(state.key("findings:security"))
+    state.rpush("findings:security", "{}")
+    r_after = store.client.ttl(state.key("findings:security"))
+
+    assert 0 < r_mid < 4
+    assert r_after > r_mid
+
+
 def test_default_ttl_is_one_hour(store):
     """The state store's own default is the run's documented crash net: one
     hour. ``--redis-ttl`` reaches this constructor unchanged."""
