@@ -58,13 +58,12 @@ from .seat import (
     run_seat,
     _utc_now,
 )
+from .render import render_findings, _count_severities
 
 DEFAULT_SEATS = ["security", "architecture", "performance"]
 DEFAULT_WALL_CLOCK_SECONDS = 600.0
 WALL_CLOCK_ENV = "COUNCIL_WALL_CLOCK_SECONDS"
 DEFAULT_OUTPUT_DIR = "runs"
-
-SEVERITY_RANK = {"high": 0, "medium": 1, "low": 2}
 
 
 def build_parser():
@@ -231,46 +230,6 @@ async def _run_all_seats(
             )
         )
     )
-
-
-def render_findings(records, path):
-    """Write one seat's findings file, ordered by severity then path:line."""
-    ordered = sorted(
-        records,
-        key=lambda record: (
-            SEVERITY_RANK.get(record.get("severity"), len(SEVERITY_RANK)),
-            str(record.get("file", "")),
-            record.get("line", 0) if isinstance(record.get("line"), int) else 0,
-        ),
-    )
-    lines = ["# Findings", ""]
-    if not ordered:
-        lines.append("(no findings)")
-    for index, record in enumerate(ordered, start=1):
-        lines.append(
-            "## %d. [%s] %s:%s — %s"
-            % (
-                index,
-                record["severity"],
-                record["file"],
-                record["line"],
-                record["title"],
-            )
-        )
-        lines.append("")
-        lines.append("- **Evidence:** %s" % record["evidence"])
-        lines.append("- **Recommendation:** %s" % record["recommendation"])
-        lines.append("")
-    path.write_text("\n".join(lines).rstrip("\n") + "\n", encoding="utf-8")
-
-
-def _count_severities(records):
-    counts = {severity: 0 for severity in FINDING_SEVERITIES}
-    for record in records:
-        severity = record.get("severity")
-        if severity in counts:
-            counts[severity] += 1
-    return counts
 
 
 def run(args, seats=None):
