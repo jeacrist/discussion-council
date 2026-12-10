@@ -10,6 +10,9 @@ No test here reaches a real model.
 import hashlib
 import json
 import re
+import subprocess
+
+import pytest
 
 import council
 from helpers import (
@@ -52,6 +55,25 @@ def _run_id_from(result):
 
 def _stub_env(stub):
     return {"COUNCIL_MODEL_URL": stub.base_url, "COUNCIL_MODEL": "council-test-model"}
+
+
+def _dangling_volumes():
+    """Names of the host's dangling volumes, or None if the query fails
+    (caller should skip) — the same convention as the helpers' container
+    query."""
+    try:
+        proc = subprocess.run(
+            ["podman", "volume", "ls", "--filter", "dangling=true",
+             "--format", "{{.Name}}"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    return {name for name in proc.stdout.split() if name}
 
 
 HIGH = {
@@ -413,3 +435,37 @@ def test_run_leaves_target_untouched(tmp_path):
     assert result.returncode == 1
     assert _snapshot(target) == before
     assert_no_council_containers()
+
+
+def test_a_passing_run_leaves_no_dangling_volume_behind(tmp_path):
+    """The redis:7-alpine image declares ``VOLUME /data``, so a plain
+    ``podman run`` creates an anonymous volume that ``--rm`` and ``rm -f``
+    never remove — enough of them exhausted podman's lock limit. A passing
+    run must leave the dangling-volume set unchanged (ticket 07, ADR-0001's
+    no-volume/no-persistence), while Redis still serves the run and the
+    container is still gone at teardown."""
+    require_podman()
+    before = _dangling_volumes()
+    if before is None:
+        pytest.skip("podman volume query failed; cannot verify volume cleanup")
+    target = _target(tmp_path)
+    out = tmp_path / "out"
+    script = [
+        [{"name": "report_finding", "arguments": HIGH}],
+        FINISH,
+    ]
+
+    with ModelStub(script) as stub:
+        result = run_council(
+            [str(target), "--seats", "security", "--output-dir", str(out)],
+            extra_env=_stub_env(stub),
+            timeout=120,
+        )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert_no_council_containers()  # Redis served the run, teardown removed it
+
+    after = _dangling_volumes()
+    assert after is not None, "podman volume query failed after the run"
+    added = after - before
+    assert not added, "run left dangling volumes behind: %s" % sorted(added)

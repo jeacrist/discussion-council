@@ -33,9 +33,12 @@ def start_redis(run_id):
     """Start the run's ephemeral Redis container; return ``(client, name)``.
 
     Per ADR 0001: ``--rm``, a random loopback host port (discovered from
-    podman, never assumed), no volume, labeled ``council=1``. Readiness is
-    redis-py ``PING`` retries against that port. On any failure the container
-    is stopped and a :class:`BootstrapError` is raised.
+    podman, never assumed), no volume, labeled ``council=1``. The image
+    declares ``VOLUME /data``, so ``/data`` is backed by a tmpfs mount:
+    podman then creates no anonymous volume for the run to leak (ticket
+    07), and Redis state stays in memory, gone with the container.
+    Readiness is redis-py ``PING`` retries against that port. On any failure
+    the container is stopped and a :class:`BootstrapError` is raised.
     """
     name = "council-redis-%s" % run_id
     try:
@@ -45,6 +48,7 @@ def start_redis(run_id):
                 "--name", name,
                 "--label", "council=1",
                 "-p", "127.0.0.1::6379",
+                "--tmpfs", "/data",
                 REDIS_IMAGE,
             ],
             capture_output=True, text=True, timeout=120,
