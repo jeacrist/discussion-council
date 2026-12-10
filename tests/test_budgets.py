@@ -279,9 +279,11 @@ def test_wall_clock_deadline_stops_the_run(tmp_path):
     assert_no_council_containers()
 
 
-def test_wall_clock_deadline_skips_remaining_seats(tmp_path):
-    """Once the wall-clock budget is gone the run stops: later seats do not
-    start, the summary still prints, and the exit code is 1."""
+def test_wall_clock_deadline_stops_every_seat(tmp_path):
+    """The wall-clock budget is shared by all seats: once it is gone every
+    seat is stopped. Parallel seats all start together, so all of them fail
+    mid-review rather than later seats being skipped before starting; the
+    summary still prints and the exit code is 1."""
     require_podman()
     target = _target(tmp_path)
     out = tmp_path / "out"
@@ -305,11 +307,44 @@ def test_wall_clock_deadline_skips_remaining_seats(tmp_path):
 
     assert result.returncode == 1, result.stdout + result.stderr
     assert "wall-clock" in result.stdout
-    # The first seat was attempted; the second never started but is still
-    # recorded as failed rather than silently omitted.
-    assert "council: seat security:" in result.stdout
+    # Both seats started together and were stopped mid-review; neither was
+    # silently omitted.
+    assert "council: seat security: failed:" in result.stdout
     assert "council: seat architecture: failed:" in result.stdout
+    assert "stopped mid-review" in result.stdout
+    assert_no_council_containers()
+
+
+def test_deadline_spent_before_seats_starts_records_them_failed(tmp_path):
+    """A wall-clock budget already spent by preflight, bootstrap, and brief
+    leaves no time for any seat: every seat is recorded as failed with the
+    "before the seat started" reason, never silently skipped."""
+    require_podman()
+    target = _target(tmp_path)
+    out = tmp_path / "out"
+
+    with ModelStub([]) as stub:
+        env = {
+            "COUNCIL_MODEL_URL": stub.base_url,
+            "COUNCIL_MODEL": "council-test-model",
+            # 1ms can never survive the podman bootstrap alone, so the
+            # deadline is always spent before any seat starts.
+            "COUNCIL_WALL_CLOCK_SECONDS": "0.001",
+        }
+        result = run_council(
+            [
+                str(target),
+                "--seats", "security,architecture",
+                "--output-dir", str(out),
+            ],
+            extra_env=env,
+            timeout=120,
+        )
+
+    assert result.returncode == 1, result.stdout + result.stderr
     assert "before the seat started" in result.stdout
+    assert "council: seat security: failed:" in result.stdout
+    assert "council: seat architecture: failed:" in result.stdout
     assert_no_council_containers()
 
 
@@ -344,15 +379,18 @@ def test_http_error_fails_only_its_seat_and_is_never_retried(tmp_path):
     require_podman()
     target = _target(tmp_path)
     out = tmp_path / "out"
-    # The security seat's only request 500s; the architecture seat then runs
-    # normally. A retry policy would double the security seat's requests.
-    script = [
-        {"http_error": 500},
-        {"tool_calls": [{"name": "report_finding", "arguments": HIGH}]},
-        FINISH,
-    ]
+    # Parallel seats route their scripts per seat: the security seat's only
+    # request 500s; the architecture seat runs normally. A retry policy
+    # would double the security seat's requests.
+    seat_scripts = {
+        "security": [{"http_error": 500}],
+        "architecture": [
+            {"tool_calls": [{"name": "report_finding", "arguments": HIGH}]},
+            FINISH,
+        ],
+    }
 
-    with ModelStub(script) as stub:
+    with ModelStub(None, seat_scripts=seat_scripts) as stub:
         result = run_council(
             [
                 str(target),

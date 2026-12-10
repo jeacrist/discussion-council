@@ -2,16 +2,18 @@
 """council.py — review a target repository from multiple specialist seats.
 
 A valid run passes the front door, then bootstraps an ephemeral Redis via
-podman, builds the deterministic brief, runs each seat's model loop (native
-tool calling) against the OpenAI-compatible endpoint, renders the findings
-file and reasoning log, tears everything down, and prints a summary. Each
-seat is bounded by the --turn-cap tool-call budget with one forced-finish
-turn, and the whole run by the COUNCIL_WALL_CLOCK_SECONDS wall-clock kill
-switch; a model error, an ignored forced finish, or a runaway turn fails one
-seat without aborting the run.
+podman, builds the deterministic brief, runs the selected seats concurrently
+as asyncio tasks — each seat's model loop (native tool calling) against the
+OpenAI-compatible endpoint — renders the findings files and reasoning logs,
+tears everything down, and prints a summary. Each seat is bounded by the
+--turn-cap tool-call budget with one forced-finish turn, and the whole run by
+the COUNCIL_WALL_CLOCK_SECONDS wall-clock kill switch; a model error, an
+ignored forced finish, or a runaway turn fails one seat without aborting the
+run. Phase and seat-status changes are published on the run's event channel.
 """
 
 import argparse
+import asyncio
 import json
 import math
 import os
@@ -1127,11 +1129,18 @@ def _report_finding(state, seat, arguments):
     return {"ok": True, "stored": record}
 
 
-def run_seat(
+async def run_seat(
     seat, model, state, run_dir, brief, target,
     turn_cap=DEFAULT_TURN_CAP, deadline=None,
 ):
     """Run one seat's model loop end to end; return its result dict.
+
+    One coroutine per seat, gathered concurrently by :func:`run`. The
+    blocking model request is the only thing that leaves the event loop:
+    it runs in a worker thread via :func:`asyncio.to_thread`, while tool
+    dispatch, Redis writes, and reasoning logs stay on the event loop's
+    (main) thread — which is where the grep SIGALRM time budget needs to
+    be. Status changes are published on the run's event channel.
 
     The system prompt is the specialist file plus the brief plus the output
     rules; tool schemas travel in the API ``tools`` field. Read tools are
@@ -1180,6 +1189,7 @@ def run_seat(
             "error": "",
         },
     )
+    state.publish("seat", seat=seat, status="running", tool_calls=0)
 
     reasoning_path = run_dir / ("%s.reasoning.log" % seat)
     executor = ToolExecutor(target)
@@ -1211,7 +1221,9 @@ def run_seat(
                 break
             timeout = min(MODEL_TIMEOUT_SECONDS, remaining)
         try:
-            choice = model.chat(messages, tools=SEAT_TOOLS, timeout=timeout)
+            choice = await asyncio.to_thread(
+                model.chat, messages, tools=SEAT_TOOLS, timeout=timeout
+            )
         except ModelError as model_error:
             error = str(model_error)
             if deadline is not None and deadline.expired():
@@ -1323,7 +1335,8 @@ def run_seat(
                 break
             timeout = min(MODEL_TIMEOUT_SECONDS, remaining)
         try:
-            choice = model.chat(
+            choice = await asyncio.to_thread(
+                model.chat,
                 messages + [{"role": "user", "content": BUDGET_NOTE % turn_cap}],
                 tools=[FINISH_ANALYSIS_TOOL],
                 timeout=timeout,
@@ -1357,16 +1370,21 @@ def run_seat(
             {key: value for key, value in message.items() if key != "reasoning_content"}
         )
 
+    final_status = "failed" if error else "done"
     state.hset(
         status_field,
         {
-            "status": "failed" if error else "done",
+            "status": final_status,
             "tool_calls": str(tool_calls),
             "failed_turns": str(failed_turns),
             "updated_at": _utc_now(),
             "error": error or "",
         },
     )
+    final_event = {"seat": seat, "status": final_status, "tool_calls": tool_calls}
+    if error:
+        final_event["error"] = error
+    state.publish("seat", **final_event)
 
     findings = []
     for raw in state.lrange("findings:%s" % seat):
@@ -1377,12 +1395,68 @@ def run_seat(
 
     return {
         "seat": seat,
-        "status": "failed" if error else "done",
+        "status": final_status,
         "tool_calls": tool_calls,
         "failed_turns": failed_turns,
         "findings": findings,
         "error": error,
     }
+
+
+async def _run_seat_task(
+    seat, model, state, run_dir, brief, target, deadline, turn_cap
+):
+    """One seat as an asyncio task: the wall-clock deadline that has already
+    been spent when the task starts is recorded as failed ("before the seat
+    started"), never silently skipped; otherwise the seat runs."""
+    if deadline is not None and deadline.expired():
+        error = WALL_CLOCK_SKIPPED % deadline.seconds
+        state.hset(
+            "status:%s" % seat,
+            {
+                "status": "failed",
+                "tool_calls": "0",
+                "failed_turns": "0",
+                "started_at": "",
+                "updated_at": _utc_now(),
+                "error": error,
+            },
+        )
+        state.publish("seat", seat=seat, status="failed", tool_calls=0, error=error)
+        return {
+            "seat": seat,
+            "status": "failed",
+            "tool_calls": 0,
+            "failed_turns": 0,
+            "findings": [],
+            "error": error,
+        }
+    return await run_seat(
+        seat, model, state, run_dir, brief, target,
+        turn_cap=turn_cap,
+        deadline=deadline,
+    )
+
+
+async def _run_all_seats(
+    seats, model, state, run_dir, brief, target, deadline, turn_cap
+):
+    """Run every seat concurrently; the results keep the seat order.
+
+    A failing seat never cancels the others: each seat task handles its own
+    errors and returns a result, and the shared :class:`RunDeadline` bounds
+    all of them.
+    """
+    return list(
+        await asyncio.gather(
+            *(
+                _run_seat_task(
+                    seat, model, state, run_dir, brief, target, deadline, turn_cap
+                )
+                for seat in seats
+            )
+        )
+    )
 
 
 def render_findings(records, path):
@@ -1426,13 +1500,13 @@ def _count_severities(records):
 
 
 def run(args, seats=None):
-    """The run pipeline: bootstrap Redis, assemble the brief, run each seat,
-    render artifacts, tear down, and summarize.
+    """The run pipeline: bootstrap Redis, assemble the brief, run all seats
+    concurrently, render artifacts, tear down, and summarize.
 
-    Returns the process exit code: 0 when every seat finished and at least
-    one finding was reported, 1 otherwise (a seat failed or reported
-    nothing). Seat failures do not abort the run — the remaining seats
-    still execute.
+    Returns the process exit code: 0 only when every seat finished (done)
+    and reported at least one finding, 1 otherwise (a seat failed, was
+    skipped, or reported nothing). Seat failures do not abort the run —
+    the remaining seats still execute.
     """
     if seats is None:
         seats = resolve_seats(args.seats)
@@ -1497,67 +1571,46 @@ def run(args, seats=None):
             refuse(str(error))
         state = RedisState(client, run_id, ttl=args.redis_ttl)
         state.set("phase", "bootstrap")
+        state.publish("phase", phase="bootstrap")
 
         brief = build_brief(args.target)
         state.set("brief", brief)
         state.set("phase", "brief")
+        state.publish("phase", phase="brief")
 
         run_dir = Path(args.output_dir) / run_id
         run_dir.mkdir(parents=True, exist_ok=True)
 
         state.set("phase", "analyze")
-        results = []
-        for seat in seats:
-            if deadline.expired():
-                # The wall-clock budget is gone: this seat and every later
-                # one is recorded as failed, never silently skipped.
-                error = WALL_CLOCK_SKIPPED % deadline.seconds
-                state.hset(
-                    "status:%s" % seat,
-                    {
-                        "status": "failed",
-                        "tool_calls": "0",
-                        "failed_turns": "0",
-                        "started_at": "",
-                        "updated_at": _utc_now(),
-                        "error": error,
-                    },
-                )
-                results.append(
-                    {
-                        "seat": seat,
-                        "status": "failed",
-                        "tool_calls": 0,
-                        "failed_turns": 0,
-                        "findings": [],
-                        "error": error,
-                    }
-                )
-                continue
-            result = run_seat(
-                seat, model, state, run_dir, brief, args.target,
-                turn_cap=args.turn_cap,
-                deadline=deadline,
+        state.publish("phase", phase="analyze")
+        results = asyncio.run(
+            _run_all_seats(
+                seats, model, state, run_dir, brief, args.target,
+                deadline, args.turn_cap,
             )
-            results.append(result)
+        )
+        findings_dir = run_dir / "findings"
+        for result in results:
             if result["status"] == "done" or result["findings"]:
-                findings_dir = run_dir / "findings"
                 findings_dir.mkdir(exist_ok=True)
                 render_findings(
-                    result["findings"], findings_dir / ("%s.md" % seat)
+                    result["findings"], findings_dir / ("%s.md" % result["seat"])
                 )
 
         state.set("phase", "teardown")
+        state.publish("phase", phase="teardown")
 
         print("council: run %s" % run_id)
         print("council: target %s" % args.target)
         print("council: duration %.2fs" % (time.monotonic() - started))
+        totals = {severity: 0 for severity in FINDING_SEVERITIES}
         total_findings = 0
-        all_done = True
         for result in results:
+            counts = _count_severities(result["findings"])
+            for severity in totals:
+                totals[severity] += counts[severity]
+            total_findings += len(result["findings"])
             if result["status"] == "done":
-                counts = _count_severities(result["findings"])
-                total_findings += len(result["findings"])
                 line = (
                     "council: seat %s: done %d tool calls, %d high / %d medium "
                     "/ %d low findings"
@@ -1577,10 +1630,18 @@ def run(args, seats=None):
                     )
                 print(line)
             else:
-                all_done = False
                 print("council: seat %s: failed: %s" % (result["seat"], result["error"]))
+        print(
+            "council: findings: %d total (%d high / %d medium / %d low)"
+            % (total_findings, totals["high"], totals["medium"], totals["low"])
+        )
         print("council: artifacts %s" % run_dir)
-        return 0 if (all_done and total_findings >= 1) else 1
+        # Exit 0 only when every seat finished (done) AND every seat
+        # reported at least one finding; any failed, skipped, or empty seat
+        # makes the run exit 1.
+        return 0 if all(
+            result["status"] == "done" and result["findings"] for result in results
+        ) else 1
     finally:
         cleanup()
         for sig, handler in previous_handlers.items():
