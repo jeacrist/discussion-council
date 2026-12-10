@@ -30,7 +30,7 @@ from pathlib import Path
 
 import redis
 
-CATALOG_DIR = Path(__file__).resolve().parent / "skills"
+CATALOG_DIR = Path(__file__).resolve().parent.parent / "skills"
 
 # Size caps for a reviewable target. Excluded directories keep dependency
 # trees and build output out of the count; only regular text files count
